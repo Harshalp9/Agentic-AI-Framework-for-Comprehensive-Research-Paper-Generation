@@ -59,13 +59,50 @@ To enable final-paper humanization, set `GOHUMANIZE_SPACE_ID` to the Hugging Fac
 
 ## Run
 
-Start the Streamlit app from the project root:
+Start the Streamlit interface from the project root (the root `app.py` remains a
+backward-compatible launcher; the interface implementation lives in `ui/`):
 
 ```bash
 streamlit run app.py
 ```
 
 Open the local URL printed by Streamlit in your browser.
+
+### FastAPI service
+
+The REST API exposes the same LangGraph workflow for other clients. Start it in
+a second terminal from the project root:
+
+```bash
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000/docs` for the interactive API reference. The main
+routes are `POST /api/v1/runs` to create a run, `GET /api/v1/runs/{run_id}` to
+check progress, `POST /api/v1/runs/{run_id}/approval` to approve or reject the
+outline, and `GET /api/v1/runs/{run_id}/state` to retrieve the generated state.
+Completed runs can be evaluated with `POST /api/v1/runs/{run_id}/evaluation`;
+the report is available from `GET /api/v1/runs/{run_id}/evaluation`.
+Run creation accepts multipart form data: a `payload` JSON object with
+`project_description`, optional `actual_results`, `authors`, and
+`generate_architecture_diagram` fields, plus optional project evidence files.
+Generated files can be retrieved from
+`GET /api/v1/runs/{run_id}/files/{filename}`.
+
+When the FastAPI health endpoint is available, Streamlit submits runs to the
+API and polls it for progress, approval requests, state, and downloads. If the
+API is not running when a new run is submitted, Streamlit falls back to the
+local graph so the original single-process workflow remains available. Once a
+run has been accepted by the API, backend errors are shown instead of silently
+starting a duplicate local run.
+
+Set `PAPERFORGE_API_URL` in the Streamlit environment to use a non-default API
+address. If `PAPERFORGE_API_KEY` is set on the API, set the same value for
+Streamlit so its requests include the bearer token. For local development, the
+API uses the graph's in-memory checkpoint and run registry; configure an API
+key before exposing it outside localhost. A production multi-worker deployment
+should move run state and checkpoints to shared persistent storage and use a
+durable job queue.
 
 ## Use
 
@@ -74,6 +111,15 @@ Open the local URL printed by Streamlit in your browser.
 3. Start generation and review the proposed outline, research gap, and retrieved literature.
 4. Approve the outline to continue writing, or reject it with feedback to request a revised plan.
 5. Review the manuscript and verification results, then download the available files.
+6. In the Evaluation tab, rate paper quality and each generated equation; review the recorded end-to-end runtime.
+
+The **Evaluation** tab records end-to-end generation time and reviewer ratings
+for paper completeness, clarity, project-evidence alignment, and academic
+structure. Each generated equation also carries a SymPy parse check and evidence
+quote check, followed by an individual reviewer correctness rating. Evaluation
+reports are written to `outputs/evaluations/` and can be downloaded from the UI.
+Quality and mathematical correctness scores are human ratings; passing SymPy's
+parser alone does not establish that an equation is correct for the project.
 
 The workflow can take several minutes because it calls language-model and literature-search services. Exported manuscript files are written under `outputs/final/`; uploaded project files are stored under `uploads/` by session. These directories may contain generated or user-provided data, so decide whether they belong in version control before staging the repository.
 
@@ -94,13 +140,19 @@ The application reads environment variables from `.env`:
 | `MISTRAL_RPS` | Mistral request rate limit | `0.2` |
 | `GEMINI_RPS` | Gemini request rate limit | `0.2` |
 | `GEMINI_MODEL` | Gemini model name | Defined in `paper.py` |
+| `PAPERFORGE_API_KEY` | Optional bearer token required by the FastAPI service when set | Not set for local development |
+| `PAPERFORGE_API_URL` | FastAPI base URL used by the Streamlit interface | `http://127.0.0.1:8000` |
 | `MAX_PROMPT_CHARS` | Maximum characters included per prompt section | `14000` |
 
 The maximum revision cycles can also be adjusted in the app sidebar.
 
 ## Project Files
 
-- `app.py` - Streamlit interface and workflow controls.
+- `app.py` - backward-compatible Streamlit launcher.
+- `ui/streamlit_app.py` - Streamlit interface and workflow controls.
+- `api/main.py` - FastAPI routes and run management.
+- `api/schemas.py` - validated HTTP request and response models.
+- `schemas.py` - Pydantic schemas for structured LLM output.
 - `paper.py` - LangGraph research, writing, verification, and export workflow.
 - `tools.py` - Semantic Scholar search and Napkin diagram tools.
 - `requirements.txt` - Python dependencies.

@@ -27,9 +27,9 @@ sentence-transformers
 chromadb
 
 # Backend API
-fastapi
-uvicorn[standard]
-python-multipart
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9
 
 # Data analysis and visualization
 numpy
@@ -39,7 +39,7 @@ matplotlib
 reportlab
 
 # Validation and structured outputs
-pydantic
+pydantic>=2.0
 
 streamlit>=1.38
 
@@ -61,3 +61,4 @@ accelerate
 torch
 spaces
 gradio_client
+sympy>=1.12

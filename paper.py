@@ -3,13 +3,14 @@ import logging
 import os
 import operator
 import re
+import ast
 import warnings
 from datetime import date
 from typing import Annotated, Any, TypedDict
 
 import httpx
+import sympy as sp
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.callbacks import BaseCallbackHandler
@@ -35,6 +36,32 @@ from reportlab.platypus import Image as ReportLabImage
 
 from tools import generate_napkin_visual, search_semantic_scholar
 from humanizer_client import humanize_text
+
+from schemas import (
+    ProjectProfile,
+    ResearchPlan,
+    LiteratureAnalysis,
+    LiteratureAnalysisReport,
+    LiteratureSynthesis,
+    ResearchGap,
+    OutlineSection,
+    PaperOutline,
+    OutlineReview,
+    WrittenSection,
+    FormulaDraft,
+    FormulaSet,
+    CitationVerificationResult,
+    CitationVerificationReport,
+    ClaimVerificationResult,
+    ClaimVerificationReport,
+    ConsistencyVerificationResult,
+    ConsistencyVerificationReport,
+    ReviewIssue,
+    ReviewReport,
+    RevisionResult,
+    FormattingResult,
+    FinalValidationResult,
+)
 
 load_dotenv()
 
@@ -268,6 +295,7 @@ GLOBAL RULES (apply to everything below):
 class ResearchState(TypedDict, total=False):
     # Input
     project_description: str
+    max_revisions: int
     uploaded_files: list[str]
     messages: Annotated[list, add_messages]
 
@@ -298,6 +326,7 @@ class ResearchState(TypedDict, total=False):
 
     # Writing
     completed_sections: list[str]
+    formula_writer_pending: bool
     title_candidates: list[str]
     selected_title: str
     abstract: str
@@ -309,6 +338,7 @@ class ResearchState(TypedDict, total=False):
     proposed_work: str
     results_and_discussion: str
     conclusion_and_future_work: str
+    formula_records: list[dict[str, Any]]
     references: list[dict[str, Any]]
 
     # Verified experimental data supplied by the user
@@ -371,32 +401,6 @@ def supervisor_node(state: ResearchState) -> dict:
 
 
 
-class ProjectProfile(BaseModel):
-    research_title: str = ""
-    research_problem: str = ""
-    domain: str = ""
-    motivation: str = ""
-    objective: str = ""
-    proposed_solution: str = ""
-    methodology: str = ""
-    dataset: str = ""
-    dataset_size: str = ""
-    input_output: str = ""
-    algorithms_models: list[str] = Field(default_factory=list)
-    frameworks: list[str] = Field(default_factory=list)
-    preprocessing: str = ""
-    training_methodology: str = ""
-    experimental_setup: str = ""
-    evaluation_metrics: list[str] = Field(default_factory=list)
-    actual_results: str = ""
-    expected_contribution: str = ""
-    limitations: str = ""
-    hardware: str = ""
-    software: str = ""
-    deployment_details: str = ""
-    confirmed_facts: list[str] = Field(default_factory=list)
-    uncertain_facts: list[str] = Field(default_factory=list)
-    missing_information: list[str] = Field(default_factory=list)
 
 
 project_understanding_llm = structured(ProjectProfile)
@@ -447,16 +451,6 @@ def project_understanding_node(state: ResearchState) -> dict:
 
 
 
-class ResearchPlan(BaseModel):
-    research_problem: str = ""
-    research_objectives: list[str] = Field(default_factory=list)
-    research_questions: list[str] = Field(default_factory=list)
-    research_contributions: list[str] = Field(default_factory=list)
-    methodology_approach: str = ""
-    evaluation_strategy: str = ""
-    literature_topics: list[str] = Field(default_factory=list)
-    required_evidence: list[str] = Field(default_factory=list)
-    limitations: list[str] = Field(default_factory=list)
 
 
 research_planner_llm = structured(ResearchPlan)
@@ -712,19 +706,8 @@ def paper_filtering_node(state: ResearchState) -> dict:
     return {"literature_results": ranked, "references": references}
 
 
-class LiteratureAnalysis(BaseModel):
-    source_id: str = ""
-    problem: str = "Not reported in the supplied abstract."
-    methodology: str = "Not reported in the supplied abstract."
-    dataset: str = "Not reported in the supplied abstract."
-    models_or_algorithms: str = "Not reported in the supplied abstract."
-    findings: str = "Not reported in the supplied abstract."
-    limitations: str = "Not reported in the supplied abstract."
-    relevance_to_project: str = ""
 
 
-class LiteratureAnalysisReport(BaseModel):
-    papers: list[LiteratureAnalysis] = Field(default_factory=list)
 
 
 literature_analysis_llm = structured(LiteratureAnalysisReport)
@@ -750,12 +733,6 @@ def literature_analysis_node(state: ResearchState) -> dict:
     return {"literature_matrix": matrix}
 
 
-class LiteratureSynthesis(BaseModel):
-    themes: list[str] = Field(default_factory=list)
-    comparative_insights: list[str] = Field(default_factory=list)
-    trends: list[str] = Field(default_factory=list)
-    evidence_based_limitations: list[str] = Field(default_factory=list)
-    writing_guidance: list[str] = Field(default_factory=list)
 
 
 literature_synthesis_llm = structured(LiteratureSynthesis)
@@ -784,15 +761,6 @@ def literature_synthesis_node(state: ResearchState) -> dict:
 
 
 
-class ResearchGap(BaseModel):
-    overall_gap: str = ""
-    identified_gaps: list[str] = Field(default_factory=list)
-    gap_evidence: list[str] = Field(default_factory=list)
-    existing_approaches: list[str] = Field(default_factory=list)
-    limitations_of_existing_work: list[str] = Field(default_factory=list)
-    project_alignment: str = ""
-    potential_contribution: str = ""
-    confidence: str = ""
 
 
 research_gap_llm = structured(ResearchGap)
@@ -834,24 +802,8 @@ def research_gap_node(state: ResearchState) -> dict:
 
 
 
-class OutlineSection(BaseModel):
-    section_number: str = ""
-    title: str
-    purpose: str = ""
-    key_points: list[str] = Field(default_factory=list)
-    evidence_needed: list[str] = Field(default_factory=list)
-    related_sources: list[str] = Field(default_factory=list)
 
 
-class PaperOutline(BaseModel):
-    title_candidates: list[str] = Field(default_factory=list)
-    abstract_plan: str = ""
-    research_problem: str = ""
-    research_objectives: list[str] = Field(default_factory=list)
-    research_gap: str = ""
-    contribution_summary: list[str] = Field(default_factory=list)
-    sections: list[OutlineSection] = Field(default_factory=list)
-    writing_notes: list[str] = Field(default_factory=list)
 
 
 paper_outline_llm = structured(PaperOutline)
@@ -958,12 +910,6 @@ def paper_outline_node(state: ResearchState) -> dict:
 # 7. AI OUTLINE REVIEW
 
 
-class OutlineReview(BaseModel):
-    decision: str = Field(description="approve or reject")
-    timeliness_assessment: str = ""
-    context_assessment: str = ""
-    outline_assessment: str = ""
-    feedback_for_planner: str = ""
 
 
 outline_review_llm = structured(OutlineReview)
@@ -1069,17 +1015,130 @@ def route_after_human_approval(state: ResearchState) -> str:
 
 
 
-class WrittenSection(BaseModel):
-    section_title: str = ""
-    content: str = ""
-    claims: list[str] = Field(default_factory=list)
-    citations_used: list[str] = Field(default_factory=list)
-    citations_needed: list[str] = Field(default_factory=list)
-    unsupported_or_missing: list[str] = Field(default_factory=list)
-    index_terms: list[str] = Field(default_factory=list)  # only used for the Abstract
 
 
 writer_llm = structured(WrittenSection)
+
+
+
+
+
+
+formula_writer_llm = structured(FormulaSet)
+
+FORMULA_WRITER_PROMPT = NO_INVENTION + """
+You are the Formula Writing Agent. Work only on the Proposed Work section.
+Write symbolic equations ONLY for operations that the supplied project evidence
+states were implemented and used. Planned, proposed, standard-but-undocumented,
+or literature-only methods are not completed project work and must not become
+equations. Do not infer an operation from a model name or metric name alone.
+
+Return zero formulas when the evidence does not explicitly support one. Each
+equation must be a simple SymPy-compatible arithmetic expression on each side
+(variable names may contain underscores; use *, /, **, +, and -). Do not use
+LaTeX, assignment syntax, prose, or undefined functions in either expression.
+Include a short verbatim evidence_quote copied from the supplied project
+materials that directly supports the operation. If no suitable quote exists,
+omit the equation. In `where`, define every symbol and state any assumptions;
+do not add parameters or values absent from the evidence. Keep subsection_title
+short and appropriate to the operation. Report important missing details in
+unsupported_or_missing, but never fill them by assumption.
+"""
+
+
+def _safe_sympy_expr(expression: str) -> sp.Expr:
+    """Parse a small arithmetic grammar without evaluating arbitrary Python."""
+    tree = ast.parse(expression, mode="eval")
+
+    def build(node):
+        if isinstance(node, ast.Expression):
+            return build(node.body)
+        if isinstance(node, ast.Name):
+            return sp.Symbol(node.id)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return sp.Integer(node.value) if isinstance(node.value, int) else sp.Float(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = build(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, ast.BinOp):
+            left, right = build(node.left), build(node.right)
+            operations = {
+                ast.Add: lambda: left + right,
+                ast.Sub: lambda: left - right,
+                ast.Mult: lambda: left * right,
+                ast.Div: lambda: left / right,
+                ast.Pow: lambda: left ** right,
+            }
+            operation = operations.get(type(node.op))
+            if operation is None:
+                raise ValueError("Unsupported symbolic operator")
+            return operation()
+        raise ValueError("Expression contains unsupported syntax")
+
+    return build(tree)
+
+
+def _normalise_evidence(value: str) -> str:
+    return " ".join(str(value).lower().split())
+
+
+def _append_implemented_formulas(
+    section_text: str, formulas: list[dict], evidence: str, prior_sections: str = "",
+    accepted_records: list[dict[str, Any]] | None = None,
+) -> str:
+    """Validate grounded equations with SymPy and append a numbered method subsection."""
+    accepted: list[tuple[str, str, str]] = []
+    evidence_normal = _normalise_evidence(evidence)
+    for formula in formulas:
+        quote = formula.get("evidence_quote", "").strip()
+        if not quote or _normalise_evidence(quote) not in evidence_normal:
+            continue
+        try:
+            lhs = _safe_sympy_expr(formula.get("left_hand_side", ""))
+            rhs = _safe_sympy_expr(formula.get("right_hand_side", ""))
+            equation = sp.pretty(sp.Eq(lhs, rhs, evaluate=False), use_unicode=True, wrap_line=False)
+        except (SyntaxError, TypeError, ValueError, ZeroDivisionError):
+            continue
+        equation = " ".join(equation.split())
+        if equation and formula.get("where", "").strip():
+            accepted.append((formula.get("subsection_title", "Implemented operation").strip(), equation,
+                             formula["where"].strip()))
+            if accepted_records is not None:
+                accepted_records.append({
+                    "subsection_title": formula.get("subsection_title", "Implemented operation").strip(),
+                    "left_hand_side": formula.get("left_hand_side", "").strip(),
+                    "right_hand_side": formula.get("right_hand_side", "").strip(),
+                    "equation": equation,
+                    "where": formula["where"].strip(),
+                    "evidence_quote": quote,
+                    "evidence_supported": True,
+                    "sympy_parseable": True,
+                    "symbols": sorted({str(symbol) for symbol in lhs.free_symbols | rhs.free_symbols}),
+                })
+
+    if not accepted:
+        return section_text
+
+    # Use the next subsection number in the Proposed Work section.
+    subsection_matches = list(re.finditer(r"(?mi)^\s*(5|V)\.(\d+)\s+", section_text))
+    numbers = [int(match.group(2)) for match in subsection_matches]
+    subsection_prefix = subsection_matches[-1].group(1) if subsection_matches else "5"
+    subsection_number = max(numbers, default=0) + 1
+    blocks = [f"{subsection_prefix}.{subsection_number} Implemented Mathematical Formulations"]
+    numbered_text = prior_sections + "\n" + section_text
+    first_equation = 1 + max(
+        [
+            int(n) for n in re.findall(
+                r"^\s*.+\s=\s.+\s+\((\d+)\)\s*$", numbered_text, flags=re.MULTILINE
+            )
+        ] or [0]
+    )
+    for index, (title, equation, where_text) in enumerate(accepted):
+        if title:
+            blocks.append(title)
+        blocks.append(f"{equation} ({first_equation + index})")
+        blocks.append(f"where {where_text}")
+    return section_text.rstrip() + "\n\n" + "\n\n".join(blocks)
 
 WRITER_PROMPT = NO_INVENTION + """
 You are the Writing Agent of PaperForge AI. Write ONE section of an IEEE-style
@@ -1180,9 +1239,9 @@ SECTION GUIDES
 
 - V. Proposed Work: use clear numbered subsections for the project-specific
   system overview, data acquisition/preparation, model or feature extraction,
-  training, and evaluation as applicable. Give each evidenced formula its own
-  numbered display line followed immediately by a "where" paragraph defining
-  all symbols, following a formal methodology-chapter style. Then describe the
+  training, and evaluation as applicable. The dedicated Formula Writing Agent
+  adds equations for implemented operations when project evidence supports
+  them; do not draft equations in this section yourself. Then describe the
   algorithm and step-by-step implementation, including inputs, outputs and
   parameters exactly as provided. Never invent details; list missing items in
   unsupported_or_missing.
@@ -1245,7 +1304,12 @@ def writer_node(state: ResearchState) -> dict:
         key = section.pop("_key")
         print(f"Writing section: {section.get('title')}")
         out = run_agent(writer_llm, WRITER_PROMPT, {**common, "CURRENT SECTION TO WRITE": section})
-        return {key: out["content"], "completed_sections": done + [key]}
+        content = out["content"]
+        return {
+            key: content,
+            "completed_sections": done + [key],
+            "formula_writer_pending": key == "proposed_work",
+        }
 
     if "abstract" not in done:
         print("Writing abstract and index terms")
@@ -1271,9 +1335,50 @@ def writer_node(state: ResearchState) -> dict:
 
 
 def route_after_writer(state: ResearchState) -> str:
+    if state.get("formula_writer_pending", False):
+        return "formula_writer"
     if _pending_sections(state) or "abstract" not in state.get("completed_sections", []):
         return "writer"
     return "citation_verification"
+
+
+def formula_writer_node(state: ResearchState) -> dict:
+    """Add only evidence-grounded, SymPy-validated implemented formulas."""
+    print("\n--- [Stage 8] Formula Writer ---")
+    evidence_parts = {
+        "PROJECT DESCRIPTION": state.get("project_description", ""),
+        "PROJECT PROFILE": state.get("project_profile", {}),
+        "CONFIRMED FACTS": state.get("confirmed_facts", []),
+        "ACTUAL RESULTS": state.get("actual_results", {}),
+        "UPLOADED PROJECT FILES": _read_uploaded(state.get("uploaded_files", [])),
+    }
+    evidence_text = "\n\n".join(_txt(value, 30000) for value in evidence_parts.values())
+    formula_result = run_agent(
+        formula_writer_llm,
+        FORMULA_WRITER_PROMPT,
+        {
+            **evidence_parts,
+            "PROPOSED WORK DRAFT (for subsection context only)": state.get("proposed_work", ""),
+        },
+        limit=30000,
+    )
+    prior_sections = "\n".join(
+        str(state.get(section_key, "")) for section_key in SECTION_KEYS if section_key != "proposed_work"
+    )
+    formula_records: list[dict[str, Any]] = []
+    proposed_work = _append_implemented_formulas(
+        state.get("proposed_work", ""), formula_result.get("formulas", []), evidence_text,
+        prior_sections, formula_records,
+    )
+    missing = list(dict.fromkeys(
+        list(state.get("missing_information", [])) + formula_result.get("unsupported_or_missing", [])
+    ))
+    return {
+        "proposed_work": proposed_work,
+        "formula_records": formula_records,
+        "formula_writer_pending": False,
+        "missing_information": missing,
+    }
 
 
 
@@ -1281,35 +1386,8 @@ def route_after_writer(state: ResearchState) -> str:
 
 
 
-class CitationVerificationResult(BaseModel):
-    citation_id: str = ""
-    citation_text: str = ""
-    cited_claim: str = ""
-    source_title: str = ""
-    source_authors: list[str] = Field(default_factory=list)
-    source_year: str = ""
-    source_doi: str = ""
-    source_url: str = ""
-    source_found: bool = False
-    claim_supported: bool = False
-    support_level: str = ""  # supported | partially_supported | unsupported | unclear
-    evidence_from_source: str = ""
-    issue: str = ""
-    recommendation: str = ""
-    section: str = ""
 
 
-class CitationVerificationReport(BaseModel):
-    overall_status: str = ""  # pass | needs_revision | insufficient_evidence
-    total_citations: int = 0
-    verified_citations: int = 0
-    unsupported_citations: int = 0
-    partial_citations: int = 0
-    unclear_citations: int = 0
-    missing_sources: int = 0
-    results: list[CitationVerificationResult] = Field(default_factory=list)
-    summary: str = ""
-    critical_issues: list[str] = Field(default_factory=list)
 
 
 citation_verification_llm = structured(CitationVerificationReport)
@@ -1461,31 +1539,8 @@ def citation_verification_node(state: ResearchState) -> dict:
 
 
 
-class ClaimVerificationResult(BaseModel):
-    claim_id: str = ""
-    claim_text: str = ""
-    section: str = ""
-    claim_type: str = ""
-    evidence_source: str = ""
-    evidence_available: bool = False
-    claim_supported: bool = False
-    support_level: str = ""
-    evidence_excerpt: str = ""
-    issue: str = ""
-    recommendation: str = ""
 
 
-class ClaimVerificationReport(BaseModel):
-    overall_status: str = ""
-    total_claims: int = 0
-    verified_claims: int = 0
-    supported_claims: int = 0
-    partial_claims: int = 0
-    unsupported_claims: int = 0
-    unclear_claims: int = 0
-    results: list[ClaimVerificationResult] = Field(default_factory=list)
-    summary: str = ""
-    critical_issues: list[str] = Field(default_factory=list)
 
 
 claim_verification_llm = structured(ClaimVerificationReport)
@@ -1563,29 +1618,8 @@ def claim_verification_node(state: ResearchState) -> dict:
 
 
 
-class ConsistencyVerificationResult(BaseModel):
-    consistency_id: str = ""
-    issue_type: str = ""
-    sections_involved: list[str] = Field(default_factory=list)
-    statement_a: str = ""
-    statement_b: str = ""
-    consistent: bool = True
-    severity: str = ""  # low | medium | high | critical
-    explanation: str = ""
-    evidence: str = ""
-    recommendation: str = ""
 
 
-class ConsistencyVerificationReport(BaseModel):
-    overall_status: str = ""
-    total_checks: int = 0
-    consistent_checks: int = 0
-    inconsistent_checks: int = 0
-    high_severity_issues: int = 0
-    critical_issues: int = 0
-    results: list[ConsistencyVerificationResult] = Field(default_factory=list)
-    summary: str = ""
-    critical_issues_list: list[str] = Field(default_factory=list)
 
 
 consistency_verification_llm = structured(ConsistencyVerificationReport)
@@ -1658,25 +1692,8 @@ def consistency_verification_node(state: ResearchState) -> dict:
 
 
 
-class ReviewIssue(BaseModel):
-    issue_id: str = ""
-    issue_type: str = ""
-    severity: str = ""
-    section: str = ""
-    description: str = ""
-    evidence: str = ""
-    recommendation: str = ""
 
 
-class ReviewReport(BaseModel):
-    overall_status: str = ""
-    issues_found: bool = False
-    total_issues: int = 0
-    high_severity_issues: int = 0
-    critical_issues: int = 0
-    issues: list[ReviewIssue] = Field(default_factory=list)
-    summary: str = ""
-    revision_required: bool = False
 
 
 review_llm = structured(ReviewReport)
@@ -1741,8 +1758,9 @@ def route_after_review(state: ResearchState) -> str:
     Revision if the reviewer did not approve, or a high/critical consistency issue
     remains. Capped at MAX_REVISIONS so the loop always terminates.
     """
-    if state.get("revision_count", 0) >= MAX_REVISIONS:
-        print(f"Revision cap ({MAX_REVISIONS}) reached - proceeding to formatting.")
+    max_revisions = state.get("max_revisions", MAX_REVISIONS)
+    if state.get("revision_count", 0) >= max_revisions:
+        print(f"Revision cap ({max_revisions}) reached - proceeding to formatting.")
         return "formatting"
     serious = any(
         i.get("severity") in {"high", "critical"}
@@ -1759,11 +1777,6 @@ def route_after_review(state: ResearchState) -> str:
 
 
 
-class RevisionResult(BaseModel):
-    section_title: str = ""
-    revised_content: str = ""
-    changes_made: list[str] = Field(default_factory=list)
-    unresolved_issues: list[str] = Field(default_factory=list)
 
 
 revision_llm = structured(RevisionResult)
@@ -2129,18 +2142,6 @@ def render_markdown(state: ResearchState) -> str:
 
 
 
-class FormattingResult(BaseModel):
-    title: str = ""
-    abstract: str = ""
-    index_terms: list[str] = Field(default_factory=list)
-    introduction: str = ""
-    motivation: str = ""
-    related_work: str = ""
-    research_gaps: str = ""
-    proposed_work: str = ""
-    results_and_discussion: str = ""
-    conclusion_and_future_work: str = ""
-    formatting_notes: list[str] = Field(default_factory=list)
 
 
 formatting_llm = structured(FormattingResult)
@@ -2260,16 +2261,6 @@ def humanizer_node(state: ResearchState) -> dict:
 
 
 
-class FinalValidationResult(BaseModel):
-    overall_status: str = ""  # pass | needs_revision | insufficient_evidence
-    manuscript_present: bool = False
-    citations_valid: bool = True
-    claims_valid: bool = True
-    consistency_valid: bool = True
-    review_passed: bool = False
-    issues: list[str] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
-    summary: str = ""
 
 
 final_validation_llm = structured(FinalValidationResult)
@@ -2379,7 +2370,8 @@ def final_validation_node(state: ResearchState) -> dict:
 
 def route_after_final_validation(state: ResearchState) -> str:
     should_export = state.get("final_validation_status", "").strip().lower() == "pass"
-    if not should_export and state.get("revision_count", 0) >= MAX_REVISIONS:
+    max_revisions = state.get("max_revisions", MAX_REVISIONS)
+    if not should_export and state.get("revision_count", 0) >= max_revisions:
         print("Revision cap reached - exporting with unresolved validation issues.")
         should_export = True
     if should_export:
@@ -2428,11 +2420,14 @@ def export_docx(state: ResearchState, output_dir: str) -> str:
 
     def para(text="", center=False, bold=False, size=10):
         p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER if center else WD_ALIGN_PARAGRAPH.JUSTIFY
+        is_equation = bool(re.match(r"^\s*.+\s=\s.+\s+\(\d+\)\s*$", text.strip()))
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER if center or is_equation else WD_ALIGN_PARAGRAPH.JUSTIFY
         p.paragraph_format.space_after = Pt(4)
         r = p.add_run(text)
-        r.bold, r.font.name, r.font.size = bold, "Times New Roman", Pt(size)
-        r._element.rPr.rFonts.set(qn("w:eastAsia"), "Times New Roman")
+        font_name = "Cambria Math" if is_equation else "Times New Roman"
+        r.bold, r.font.name, r.font.size = bold, font_name, Pt(size)
+        for font_slot in ("ascii", "hAnsi", "eastAsia", "cs"):
+            r._element.rPr.rFonts.set(qn(f"w:{font_slot}"), font_name)
         return p
 
     def columns(section, count):
@@ -2623,7 +2618,7 @@ def export_latex(state: ResearchState, output_dir: str) -> str:
 def document_export_node(state: ResearchState) -> dict:
     print("\n--- [Stage 18] Document Export ---")
     status = state.get("final_validation_status", "")
-    forced = state.get("revision_count", 0) >= MAX_REVISIONS
+    forced = state.get("revision_count", 0) >= state.get("max_revisions", MAX_REVISIONS)
     if status != "pass" and not forced:
         print("Export skipped: final validation did not pass.")
         return {"output_files": state.get("output_files", [])}
@@ -2673,6 +2668,7 @@ graph.add_node("paper_outline", paper_outline_node, retry_policy=RETRY)
 graph.add_node("outline_review", outline_review_node, retry_policy=RETRY)
 graph.add_node("human_approval", human_approval_node)
 graph.add_node("writer", writer_node, retry_policy=RETRY)
+graph.add_node("formula_writer", formula_writer_node, retry_policy=RETRY)
 graph.add_node("citation_verification", citation_verification_node, retry_policy=RETRY)
 graph.add_node("claim_verification", claim_verification_node, retry_policy=RETRY)
 graph.add_node("consistency_verification", consistency_verification_node, retry_policy=RETRY)
@@ -2720,8 +2716,13 @@ graph.add_conditional_edges(
 graph.add_conditional_edges(
     "writer",
     route_after_writer,
-    {"writer": "writer", "citation_verification": "citation_verification"},
+    {
+        "writer": "writer",
+        "formula_writer": "formula_writer",
+        "citation_verification": "citation_verification",
+    },
 )
+graph.add_edge("formula_writer", "writer")
 
 graph.add_edge("citation_verification", "claim_verification")
 graph.add_edge("claim_verification", "consistency_verification")
