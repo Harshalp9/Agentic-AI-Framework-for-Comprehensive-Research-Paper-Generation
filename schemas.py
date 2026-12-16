@@ -265,4 +265,28 @@ class FinalValidationResult(BaseModel):
     summary: str = ""
 
 
-__all__ = ['ProjectProfile', 'ResearchPlan', 'LiteratureAnalysis', 'LiteratureAnalysisReport', 'LiteratureSynthesis', 'ResearchGap', 'OutlineSection', 'PaperOutline', 'OutlineReview', 'WrittenSection', 'FormulaDraft', 'FormulaSet', 'CitationVerificationResult', 'CitationVerificationReport', 'ClaimVerificationResult', 'ClaimVerificationReport', 'ConsistencyVerificationResult', 'ConsistencyVerificationReport', 'ReviewIssue', 'ReviewReport', 'RevisionResult', 'FormattingResult', 'FinalValidationResult']
+class EvaluationDimension(BaseModel):
+    score: int = Field(ge=1, le=5)
+    rationale: str = ""
+
+
+class EquationEvaluation(BaseModel):
+    equation: str = ""
+    score: int = Field(ge=1, le=5)
+    rationale: str = ""
+
+
+class PaperEvaluationReport(BaseModel):
+    overall_score: float = Field(ge=1, le=5)
+    completeness: EvaluationDimension
+    clarity: EvaluationDimension
+    project_alignment: EvaluationDimension
+    academic_structure: EvaluationDimension
+    evidence_grounding: EvaluationDimension
+    strengths: list[str] = Field(default_factory=list)
+    improvement_areas: list[str] = Field(default_factory=list)
+    equation_evaluations: list[EquationEvaluation] = Field(default_factory=list)
+    summary: str = ""
+
+
+__all__ = ['ProjectProfile', 'ResearchPlan', 'LiteratureAnalysis', 'LiteratureAnalysisReport', 'LiteratureSynthesis', 'ResearchGap', 'OutlineSection', 'PaperOutline', 'OutlineReview', 'WrittenSection', 'FormulaDraft', 'FormulaSet', 'CitationVerificationResult', 'CitationVerificationReport', 'ClaimVerificationResult', 'ClaimVerificationReport', 'ConsistencyVerificationResult', 'ConsistencyVerificationReport', 'ReviewIssue', 'ReviewReport', 'RevisionResult', 'FormattingResult', 'FinalValidationResult', 'EvaluationDimension', 'EquationEvaluation', 'PaperEvaluationReport']

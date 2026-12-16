@@ -5,7 +5,7 @@ import operator
 import re
 import ast
 import warnings
-from datetime import date
+from datetime import datetime, timezone
 from typing import Annotated, Any, TypedDict
 
 import httpx
@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.rate_limiters import InMemoryRateLimiter
+from langchain_groq import ChatGroq
 from langchain_mistralai import ChatMistralAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -34,7 +35,7 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from reportlab.platypus import Image as ReportLabImage
 
-from tools import generate_napkin_visual, search_semantic_scholar
+from tools import generate_napkin_visual, search_arxiv, search_semantic_scholar
 from humanizer_client import humanize_text
 
 from schemas import (
@@ -61,12 +62,11 @@ from schemas import (
     RevisionResult,
     FormattingResult,
     FinalValidationResult,
+    PaperEvaluationReport,
 )
 
 load_dotenv()
 
-# Silence the harmless Gemini AFC warning
-logging.getLogger("google_genai.models").setLevel(logging.ERROR)
 warnings.filterwarnings("ignore", message=".*fixed sampling defaults.*")
 
 
@@ -74,17 +74,17 @@ warnings.filterwarnings("ignore", message=".*fixed sampling defaults.*")
 
 
 MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "2"))
-MAX_TOOL_MESSAGES = 8          # cap on Semantic Scholar tool rounds
+MAX_TOOL_MESSAGES = 8          # cap on literature-search tool rounds
 MIN_RELEVANT_SOURCES = 15
 MAX_CHARS = int(os.getenv("MAX_PROMPT_CHARS", "14000"))
 MANUSCRIPT_CHARS = 40000
 
 
-# MODELS  (rate limited + retries + optional Gemini fallback)
+# MODELS (Mistral for generation, Groq for verification and evaluation)
 
 
 class LLMErrorLogger(BaseCallbackHandler):
-    """Prints the real error from each provider (with_fallbacks hides all but the first)."""
+    """Prints a concise provider error when an LLM request fails."""
 
     def __init__(self, name: str):
         self.name = name
@@ -92,8 +92,6 @@ class LLMErrorLogger(BaseCallbackHandler):
     def on_llm_error(self, error, **kwargs):
         print(f"[{self.name} error] {type(error).__name__}: {str(error)[:200]}")
 
-
-PRIMARY = os.getenv("PRIMARY_LLM", "mistral").lower()
 
 mistral = ChatMistralAI(
     model="mistral-small-latest",
@@ -107,40 +105,28 @@ mistral = ChatMistralAI(
     callbacks=[LLMErrorLogger("mistral")],
 )
 
-gemini = None
-if os.getenv("GOOGLE_API_KEY"):
-    try:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-
-        gemini = ChatGoogleGenerativeAI(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
-            rate_limiter=InMemoryRateLimiter(
-                requests_per_second=float(os.getenv("GEMINI_RPS", "0.2")),
-                check_every_n_seconds=0.1,
-                max_bucket_size=1,
-            ),
-            callbacks=[LLMErrorLogger("gemini")],
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"Gemini unavailable: {exc}")
+groq = ChatGroq(
+    model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+    max_retries=2,
+    callbacks=[LLMErrorLogger("groq")],
+)
 
 # Keep both tools available centrally, but expose only the relevant tool to
 # each model so literature research cannot trigger diagram generation.
-tools = [search_semantic_scholar, generate_napkin_visual]
-tool_llm = gemini if gemini is not None else mistral
-llm_with_tools = tool_llm.bind_tools([search_semantic_scholar])
+tools = [search_semantic_scholar, search_arxiv, generate_napkin_visual]
+tool_llm = mistral
+llm_with_tools = tool_llm.bind_tools([search_semantic_scholar, search_arxiv])
 napkin_llm_with_tools = tool_llm.bind_tools([generate_napkin_visual])
 
 
 def structured(schema):
-    """Structured-output chain: PRIMARY_LLM first, the other provider as fallback."""
-    mistral_chain = mistral.with_structured_output(schema)
-    if gemini is None:
-        return mistral_chain
-    gemini_chain = gemini.with_structured_output(schema)
-    if PRIMARY == "gemini":
-        return gemini_chain.with_fallbacks([mistral_chain])
-    return mistral_chain.with_fallbacks([gemini_chain])
+    """Structured-output chain for the Mistral writing and planning agents."""
+    return mistral.with_structured_output(schema)
+
+
+def groq_structured(schema):
+    """Structured-output chain for Groq verification and evaluation agents."""
+    return groq.with_structured_output(schema)
 
 
 def _should_retry(exc: Exception) -> bool:
@@ -367,6 +353,7 @@ class ResearchState(TypedDict, total=False):
     final_validation_status: str
     final_validation_issues: list[str]
     final_validation_warnings: list[str]
+    paper_evaluation: dict[str, Any]
 
     # Output
     final_manuscript: str
@@ -380,9 +367,9 @@ class ResearchState(TypedDict, total=False):
 
 SUPERVISOR_PROMPT = """You are PaperForge AI's Supervisor Agent. 
 Coordinate the existing workflow specialists; do not invent agents, tools, capabilities, or routes. 
-Follow the graph's stage order: project understanding, planning, Semantic Scholar search, literature analysis, gap identification, outline review and human approval, drafting, verification, review and revision, formatting, final validation, then export. 
+Follow the graph's stage order: project understanding, planning, literature searches via Semantic Scholar and arXiv, literature analysis, gap identification, outline review and human approval, drafting, verification, review and revision, formatting, final validation, automated Groq evaluation, then export.
 Use the human approval interrupt before drafting and pass outline feedback through the supported revision flow. Keep confirmed, uncertain, and missing information distinct. Treat the user's description, uploaded evidence, and supplied results as sources of truth. 
-Never invent methods, datasets, results, papers, authors, citations, or bibliographic details. Literature search must use the available Semantic Scholar tool. Complete citation, claim, consistency, and review checks; respect the configured revision limit. Use humanization and diagram generation only when configured or enabled, never in place of verification. 
+Never invent methods, datasets, results, papers, authors, citations, or bibliographic details. Literature searches must use the available Semantic Scholar and arXiv tools. Complete citation, claim, consistency, and review checks; respect the configured revision limit. Use humanization and diagram generation only when configured or enabled, never in place of verification.
 Make missing inputs and unresolved validation issues visible. Export only after final validation, and report export failures accurately. Your role is orchestration, not content fabrication."""
 
 
@@ -500,11 +487,12 @@ def research_planner_node(state: ResearchState) -> dict:
 
 LITERATURE_RESEARCH_PROMPT = """
 You are the Literature Research Agent of PaperForge AI.
-Use the search_semantic_scholar tool to find academic papers relevant to the
-research plan.
-- Run 3 to 6 DIFFERENT, specific searches based on the literature topics and
-  research questions (call the tool; do not answer from memory). Aim to collect
-  at least 15 unique, relevant papers when the search results permit it.
+Use search_semantic_scholar and search_arxiv to find academic papers relevant
+to the research plan.
+- Run 3 to 6 DIFFERENT, specific searches across both tools based on the
+  literature topics and research questions (call the tools; do not answer from
+  memory). Use each search tool at least once. Aim to collect at least 15
+  unique, relevant papers when the search results permit it.
 - Review the tool results that come back. When you have enough relevant papers,
   stop calling tools and reply with a one-paragraph summary of what was found.
 - Never invent papers, authors, DOIs, years or other metadata.
@@ -525,10 +513,8 @@ def literature_research_node(state: ResearchState) -> dict:
         HumanMessage(content=prompt_input),
     ] + history
 
-    # Some providers (e.g. Gemini) reject a request whose final turn is an
-    # assistant message with no tool call ("model prefilling" is not
-    # supported; the final turn must be a user message or a function
-    # response). route_after_literature can loop back to this node when the
+    # Some chat APIs reject a request whose final turn is an assistant
+    # message with no tool call. route_after_literature can loop back here when the
     # model replied without calling the tool (to force more distinct
     # searches), which otherwise leaves `history` ending on a bare AIMessage.
     # Append a nudge HumanMessage in that case so every request ends on a
@@ -537,7 +523,8 @@ def literature_research_node(state: ResearchState) -> dict:
         messages.append(
             HumanMessage(
                 content=(
-                    "Run at least one more distinct search_semantic_scholar query "
+                    "Run at least one more distinct literature search using either "
+                    "search_semantic_scholar or search_arxiv "
                     "on a topic or angle you haven't tried yet before summarizing."
                 )
             )
@@ -554,7 +541,7 @@ def route_after_literature(state: ResearchState) -> str:
     tool_rounds = sum(1 for m in messages if isinstance(m, ToolMessage))
     agent_rounds = sum(1 for m in messages if not isinstance(m, ToolMessage))
     if getattr(messages[-1], "tool_calls", None) and tool_rounds < MAX_TOOL_MESSAGES:
-        return "semantic_scholar"
+        return "literature_search_tools"
     # Do not settle after one broad search. Re-prompt the retrieval agent for
     # distinct queries, while retaining a finite escape hatch for unavailable
     # tools or providers that decline to call the search tool.
@@ -644,7 +631,7 @@ def collect_literature_node(state: ResearchState) -> dict:
             continue
         for raw in _extract_papers(payload):
             p = _normalise_paper(raw)
-            key = (p.get("paperId") or p["doi"] or p["title"]).strip().lower()
+            key = (p.get("doi") or p["title"]).strip().lower()
             if not p["title"] or key in seen:
                 continue
             seen.add(key)
@@ -664,7 +651,7 @@ def collect_literature_node(state: ResearchState) -> dict:
     if 0 < len(papers) < MIN_RELEVANT_SOURCES:
         print(f"WARNING: only {len(papers)}/{MIN_RELEVANT_SOURCES} unique relevant papers were available.")
     if not papers:
-        print("WARNING: no literature retrieved - citations will be unsupported. Check tools.py / Semantic Scholar limits.")
+        print("WARNING: no literature retrieved - citations will be unsupported. Check tools.py and the search service availability.")
     return {"literature_results": papers, "references": references}
 
 
@@ -1390,7 +1377,7 @@ def formula_writer_node(state: ResearchState) -> dict:
 
 
 
-citation_verification_llm = structured(CitationVerificationReport)
+citation_verification_llm = groq_structured(CitationVerificationReport)
 
 CITATION_VERIFICATION_PROMPT = NO_INVENTION + """
 You are the Citation Verification Agent of PaperForge AI. VERIFICATION ONLY:
@@ -1543,7 +1530,7 @@ def citation_verification_node(state: ResearchState) -> dict:
 
 
 
-claim_verification_llm = structured(ClaimVerificationReport)
+claim_verification_llm = groq_structured(ClaimVerificationReport)
 
 CLAIM_VERIFICATION_PROMPT = NO_INVENTION + """
 You are the Claim Verification Agent of PaperForge AI. VERIFICATION ONLY: do not
@@ -1622,7 +1609,7 @@ def claim_verification_node(state: ResearchState) -> dict:
 
 
 
-consistency_verification_llm = structured(ConsistencyVerificationReport)
+consistency_verification_llm = groq_structured(ConsistencyVerificationReport)
 
 CONSISTENCY_VERIFICATION_PROMPT = NO_INVENTION + """
 You are the Consistency Verification Agent of PaperForge AI. VERIFICATION ONLY:
@@ -2263,7 +2250,7 @@ def humanizer_node(state: ResearchState) -> dict:
 
 
 
-final_validation_llm = structured(FinalValidationResult)
+final_validation_llm = groq_structured(FinalValidationResult)
 
 FINAL_VALIDATION_PROMPT = NO_INVENTION + """
 You are the Final Validation Agent of PaperForge AI. VALIDATION ONLY: do not
@@ -2368,21 +2355,74 @@ def final_validation_node(state: ResearchState) -> dict:
     }
 
 
+PAPER_EVALUATION_PROMPT = NO_INVENTION + """
+You are PaperForge's independent paper-quality evaluator. Evaluate the supplied
+final manuscript and evidence; do not rewrite it or infer facts that are absent.
+Score each dimension from 1 (poor) to 5 (excellent), with a concise evidence-
+based rationale:
+- completeness: required scholarly content and adequate coverage;
+- clarity: readability, organization, and coherent argument;
+- project_alignment: fidelity to the supplied project profile and actual results;
+- academic_structure: appropriate research-paper organization and scholarly tone;
+- evidence_grounding: claims, results, and citations are traceable to supplied
+  evidence and references.
+The overall_score is the arithmetic mean of the five dimension scores, rounded to
+one decimal. List specific strengths and improvement areas. Do not reward an
+unsupported result or fabricate missing content. If equations are provided,
+assess only the mathematical clarity and consistency with the stated method and
+evidence; explain uncertainty instead of assuming correctness. Give one score
+from 1 to 5 and rationale for every supplied equation, preserving its text.
+"""
+
+
+paper_evaluation_llm = groq_structured(PaperEvaluationReport)
+
+
+def paper_evaluation_node(state: ResearchState) -> dict:
+    print("\n--- [Stage 18] Automated Paper Evaluation (Groq) ---")
+    report = run_agent(
+        paper_evaluation_llm,
+        PAPER_EVALUATION_PROMPT,
+        {
+            "FINAL MANUSCRIPT": state.get("final_manuscript", ""),
+            "PROJECT PROFILE": state.get("project_profile", {}),
+            "ACTUAL PROJECT RESULTS": state.get("actual_results", {}),
+            "REFERENCES": state.get("references", []),
+            "VERIFICATION RESULTS": state.get("verification_results", []),
+            "EQUATIONS": state.get("formula_records", []),
+        },
+        limit=MANUSCRIPT_CHARS,
+    )
+    report["evaluated_at"] = datetime.now(timezone.utc).isoformat()
+    return {
+        "paper_evaluation": report,
+        "verification_results": [{
+            "verification_type": "automated_paper_evaluation",
+            "status": "completed",
+            "overall_score": report.get("overall_score"),
+            "summary": report.get("summary", ""),
+            "improvement_areas": report.get("improvement_areas", []),
+        }],
+    }
+
+
 def route_after_final_validation(state: ResearchState) -> str:
     should_export = state.get("final_validation_status", "").strip().lower() == "pass"
     max_revisions = state.get("max_revisions", MAX_REVISIONS)
     if not should_export and state.get("revision_count", 0) >= max_revisions:
         print("Revision cap reached - exporting with unresolved validation issues.")
         should_export = True
-    if should_export:
-        if (
-            state.get("generate_architecture_diagram", False)
-            and os.getenv("NAPKIN_API_KEY", "").strip()
-            and state.get("proposed_work", "").strip()
-        ):
-            return "napkin_request"
-        return "document_export"
-    return "revision"
+    return "paper_evaluation" if should_export else "revision"
+
+
+def route_after_paper_evaluation(state: ResearchState) -> str:
+    if (
+        state.get("generate_architecture_diagram", False)
+        and os.getenv("NAPKIN_API_KEY", "").strip()
+        and state.get("proposed_work", "").strip()
+    ):
+        return "napkin_request"
+    return "document_export"
 
 
 
@@ -2655,7 +2695,7 @@ graph.add_node("supervisor", supervisor_node)
 graph.add_node("project_understanding", project_understanding_node, retry_policy=RETRY)
 graph.add_node("research_planner", research_planner_node, retry_policy=RETRY)
 graph.add_node("literature_research", literature_research_node, retry_policy=RETRY)
-graph.add_node("semantic_scholar", ToolNode([search_semantic_scholar]))
+graph.add_node("literature_search_tools", ToolNode([search_semantic_scholar, search_arxiv]))
 graph.add_node("napkin_request", napkin_request_node)
 graph.add_node("napkin_tool", ToolNode([generate_napkin_visual]))
 graph.add_node("napkin_result", napkin_result_node)
@@ -2677,6 +2717,7 @@ graph.add_node("revision", revision_node, retry_policy=RETRY)
 graph.add_node("formatting", formatting_node, retry_policy=RETRY)
 graph.add_node("humanizer", humanizer_node)
 graph.add_node("final_validation", final_validation_node, retry_policy=RETRY)
+graph.add_node("paper_evaluation", paper_evaluation_node, retry_policy=RETRY)
 graph.add_node("document_export", document_export_node)
 
 graph.add_edge(START, "supervisor")
@@ -2688,12 +2729,12 @@ graph.add_conditional_edges(
     "literature_research",
     route_after_literature,
     {
-        "semantic_scholar": "semantic_scholar",
+        "literature_search_tools": "literature_search_tools",
         "literature_research": "literature_research",
         "collect_literature": "collect_literature",
     },
 )
-graph.add_edge("semantic_scholar", "literature_research")
+graph.add_edge("literature_search_tools", "literature_research")
 graph.add_edge("collect_literature", "paper_filtering")
 graph.add_edge("paper_filtering", "literature_analysis")
 graph.add_edge("literature_analysis", "literature_synthesis")
@@ -2740,10 +2781,14 @@ graph.add_conditional_edges(
     "final_validation",
     route_after_final_validation,
     {
-        "napkin_request": "napkin_request",
-        "document_export": "document_export",
+        "paper_evaluation": "paper_evaluation",
         "revision": "revision",
     },
+)
+graph.add_conditional_edges(
+    "paper_evaluation",
+    route_after_paper_evaluation,
+    {"napkin_request": "napkin_request", "document_export": "document_export"},
 )
 graph.add_conditional_edges(
     "napkin_request",

@@ -82,16 +82,6 @@ def approve_run(run_id: str, decision: dict[str, Any]) -> dict[str, Any]:
     return _json_response(response)
 
 
-def submit_evaluation(run_id: str, evaluation: dict[str, Any]) -> dict[str, Any]:
-    response = requests.post(
-        f"{base_url()}/api/v1/runs/{run_id}/evaluation",
-        headers=_headers(),
-        json=evaluation,
-        timeout=(2, 15),
-    )
-    return _json_response(response)
-
-
 def get_evaluation(run_id: str) -> dict[str, Any]:
     response = requests.get(
         f"{base_url()}/api/v1/runs/{run_id}/evaluation",

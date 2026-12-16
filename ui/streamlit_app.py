@@ -125,25 +125,26 @@ STAGES = [
     ("formatting", "Format", "🎨"),
     ("humanizer", "Humanize", "✨"),
     ("final_validation", "Validate", "🛡️"),
+    ("paper_evaluation", "Evaluate", "📊"),
     ("napkin_request", "Architecture diagram", "🖼️"),
     ("document_export", "Export", "📦"),
 ]
 STAGE_IDS = [s[0] for s in STAGES]
 
 NODE_TO_STAGE = {
-    "semantic_scholar": "literature_research",
+    "literature_search_tools": "literature_research",
     "collect_literature": "literature_research",
     "napkin_tool": "napkin_request",
     "napkin_result": "napkin_request",
 }
-STAY_ON_STAGE = {"literature_research", "semantic_scholar", "writer", "formula_writer"}
+STAY_ON_STAGE = {"literature_research", "literature_search_tools", "writer", "formula_writer"}
 
 NODE_LABELS = {
     "supervisor": "Supervisor",
     "project_understanding": "Project understanding",
     "research_planner": "Research planner",
     "literature_research": "Literature agent",
-    "semantic_scholar": "Literature search",
+    "literature_search_tools": "Semantic Scholar and arXiv search",
     "collect_literature": "Literature collection",
     "paper_filtering": "Paper filtering and ranking",
     "literature_analysis": "Paper analysis",
@@ -161,6 +162,7 @@ NODE_LABELS = {
     "formatting": "Formatting",
     "humanizer": "Humanization",
     "final_validation": "Final validation",
+    "paper_evaluation": "Automated paper evaluation",
     "napkin_request": "Architecture diagram request",
     "napkin_tool": "Diagram generation",
     "napkin_result": "Architecture diagram result",
@@ -322,6 +324,9 @@ def summarize(node: str, upd) -> str:
             return f"cycle {upd.get('revision_count', '?')}: {str(upd.get('review_feedback', ''))[:120]}"
         if node == "final_validation":
             return f"status: **{upd.get('final_validation_status', '?')}**"
+        if node == "paper_evaluation":
+            score = upd.get("paper_evaluation", {}).get("overall_score", "n/a")
+            return f"overall score: **{score} / 5**"
         if node == "document_export":
             return f"{len(upd.get('output_files', []))} files"
     except Exception:  # noqa: BLE001
@@ -339,18 +344,18 @@ def _coerce(v: str):
 def safe_ui_error(value: object) -> str:
     message = str(value)
     message = re.sub(
-        r"\b(?:mistral|gemini|gpt-\d+(?:\.\d+)*|claude)[-_][A-Za-z0-9.-]+\b",
+        r"\b(?:mistral|groq|gpt-\d+(?:\.\d+)*|claude)[-_][A-Za-z0-9./-]+\b",
         "[model]",
         message,
         flags=re.IGNORECASE,
     )
     message = re.sub(
-        r"\b(?:paperforge\s+api|fastapi|mistral|gemini|google_genai|semantic scholar|napkin|openai|anthropic)\b",
+        r"\b(?:paperforge\s+api|fastapi|mistral|groq|semantic scholar|napkin|openai|anthropic)\b",
         "generation service",
         message,
         flags=re.IGNORECASE,
     )
-    configured_model = os.getenv("GEMINI_MODEL", "").strip()
+    configured_model = os.getenv("GROQ_MODEL", "").strip()
     if configured_model:
         message = re.sub(re.escape(configured_model), "[model]", message, flags=re.IGNORECASE)
     return message
@@ -805,16 +810,6 @@ def _issue_table(label: str, issues: list):
             st.success("No issues.")
 
 
-QUALITY_RATINGS = {
-    "Select a rating": None,
-    "1 — Poor": 1,
-    "2 — Fair": 2,
-    "3 — Good": 3,
-    "4 — Very good": 4,
-    "5 — Excellent": 5,
-}
-
-
 def _save_local_evaluation(report: dict) -> str:
     project_root = Path(__file__).resolve().parents[1]
     output_dir = project_root / "outputs" / "evaluations"
@@ -834,28 +829,49 @@ def _render_evaluation(vals: dict):
         except Exception:  # noqa: BLE001 - no evaluation exists yet
             pass
 
-    report = ss.evaluation_report
+    report = ss.evaluation_report or vals.get("paper_evaluation")
+    if report and not ss.api_mode and not ss.evaluation_report:
+        report = {
+            **report,
+            "run_id": ss.thread_id,
+            "title": vals.get("selected_title"),
+            "duration_seconds": round(ss.duration_seconds or 0.0, 3),
+        }
+        report["report_path"] = _save_local_evaluation(report)
+        ss.evaluation_report = report
+
     if report:
-        quality_scores = report.get("quality_scores", {})
-        quality_average = report.get("quality_average")
-        equation_average = report.get("equation_average")
-        equation_ratings = [
-            row.get("reviewer_correctness_rating") for row in report.get("equations", [])
-            if row.get("reviewer_correctness_rating") is not None
+        dimensions = [
+            ("Completeness", "completeness"),
+            ("Clarity", "clarity"),
+            ("Project alignment", "project_alignment"),
+            ("Academic structure", "academic_structure"),
+            ("Evidence grounding", "evidence_grounding"),
         ]
-        if quality_average is None and quality_scores:
-            quality_average = sum(quality_scores.values()) / len(quality_scores)
-        if equation_average is None and equation_ratings:
-            equation_average = sum(equation_ratings) / len(equation_ratings)
-        quality_text = f"{quality_average:.2f} / 5" if quality_average is not None else "not scored"
-        equation_text = f"{equation_average:.2f} / 5" if equation_average is not None else "not applicable"
         with st.container(border=True):
-            st.success("Evaluation saved.")
-            c1, c2, c3 = st.columns(3)
-            c1.metric("End-to-end runtime", f"{report.get('duration_seconds', 0):.1f} s")
-            c2.metric("Paper quality", quality_text)
-            c3.metric("Equation correctness", equation_text)
-            st.caption(f"Saved at {report.get('evaluated_at', 'unknown time')}")
+            st.success(f"Automated Groq evaluation: {report.get('overall_score', 'n/a')} / 5")
+            st.caption(report.get("summary", ""))
+            score_cols = st.columns(len(dimensions))
+            for column, (label, key) in zip(score_cols, dimensions):
+                result = report.get(key, {})
+                score = result.get("score") if isinstance(result, dict) else result
+                column.metric(label, f"{score} / 5" if score is not None else "n/a")
+                rationale = result.get("rationale") if isinstance(result, dict) else None
+                if rationale:
+                    column.caption(rationale)
+            st.caption(f"Evaluation time: {report.get('evaluated_at', 'unknown')}")
+            if report.get("strengths"):
+                st.markdown("**Strengths**")
+                for item in report["strengths"]:
+                    st.markdown(f"- {item}")
+            if report.get("improvement_areas"):
+                st.markdown("**Areas to improve**")
+                for item in report["improvement_areas"]:
+                    st.markdown(f"- {item}")
+            equations = report.get("equation_evaluations", [])
+            if equations:
+                with st.expander("Equation evaluation"):
+                    st.dataframe(equations, use_container_width=True, hide_index=True)
             with st.expander("Evaluation details"):
                 st.json(report)
             st.download_button(
@@ -866,100 +882,7 @@ def _render_evaluation(vals: dict):
                 key="evaluation_report_download",
             )
         return
-
-    duration = ss.duration_seconds
-    if duration is None and ss.run_started_at is not None:
-        duration = max(0.0, time.perf_counter() - ss.run_started_at)
-    st.metric("End-to-end generation time", f"{duration:.1f} s" if duration is not None else "unavailable")
-    st.caption("Runtime includes time waiting for outline approval. Quality and equation scores are reviewer ratings, not AI judgments.")
-
-    formulas = vals.get("formula_records", [])
-    if formulas:
-        st.markdown("**Equation checks** — SymPy parsing and evidence-quote grounding are automatic. Rate whether each equation is mathematically correct for the implemented method and whether its assumptions are appropriate.")
-    else:
-        st.info("No evidence-supported equations were generated. Equation correctness is not applicable for this paper.")
-
-    with st.form("paper_evaluation_form", border=True):
-        st.markdown("**Paper quality** — rate each dimension from 1 (poor) to 5 (excellent).")
-        quality_labels = [
-            ("Completeness", "quality_completeness"),
-            ("Clarity and coherence", "quality_clarity"),
-            ("Alignment with project evidence", "quality_project_alignment"),
-            ("Academic structure", "quality_academic_structure"),
-        ]
-        quality_choices: dict[str, str] = {}
-        quality_cols = st.columns(2)
-        for index, (label, key) in enumerate(quality_labels):
-            quality_choices[key] = quality_cols[index % 2].selectbox(
-                label, list(QUALITY_RATINGS), key=f"eval_{key}"
-            )
-
-        equation_choices = []
-        for index, formula in enumerate(formulas, start=1):
-            st.markdown(f"**Equation {index}: {formula.get('subsection_title', 'Implemented operation')}**")
-            st.code(formula.get("equation", ""), language=None)
-            st.caption(
-                "SymPy parse: passed · Evidence quote: grounded · Symbols: "
-                + (", ".join(formula.get("symbols", [])) or "none")
-            )
-            if formula.get("where"):
-                st.caption(f"Definitions and assumptions: {formula['where']}")
-            if formula.get("evidence_quote"):
-                st.caption(f"Evidence: “{formula['evidence_quote']}”")
-            equation_choices.append(st.selectbox(
-                f"Equation {index} correctness", list(QUALITY_RATINGS), key=f"eval_equation_{index}"
-            ))
-
-        quality_notes = st.text_area("Paper quality notes (optional)", max_chars=3000, key="eval_quality_notes")
-        equation_notes = st.text_area("Equation review notes (optional)", max_chars=3000, key="eval_equation_notes")
-        submitted = st.form_submit_button("Save evaluation", type="primary")
-
-    if submitted:
-        if any(choice == "Select a rating" for choice in quality_choices.values()):
-            st.error("Rate all four paper quality dimensions before saving.")
-            return
-        if any(choice == "Select a rating" for choice in equation_choices):
-            st.error("Rate every generated equation before saving.")
-            return
-        scores = {key: QUALITY_RATINGS[choice] for key, choice in quality_choices.items()}
-        ratings = [QUALITY_RATINGS[choice] for choice in equation_choices]
-        payload = {
-            **scores,
-            "equation_ratings": ratings,
-            "quality_notes": quality_notes.strip(),
-            "equation_notes": equation_notes.strip(),
-        }
-        try:
-            if ss.api_mode and ss.api_run_id:
-                api_client.submit_evaluation(ss.api_run_id, payload)
-                report = api_client.get_evaluation(ss.api_run_id)
-            else:
-                quality_result = {
-                    "completeness": scores["quality_completeness"],
-                    "clarity": scores["quality_clarity"],
-                    "project_alignment": scores["quality_project_alignment"],
-                    "academic_structure": scores["quality_academic_structure"],
-                }
-                report = {
-                    "run_id": ss.thread_id,
-                    "title": vals.get("selected_title"),
-                    "evaluated_at": datetime.now(timezone.utc).isoformat(),
-                    "duration_seconds": round(duration or 0.0, 3),
-                    "quality_scores": quality_result,
-                    "quality_average": round(sum(quality_result.values()) / len(quality_result), 2),
-                    "quality_notes": quality_notes.strip(),
-                    "equations": [
-                        {**formula, "reviewer_correctness_rating": ratings[index]}
-                        for index, formula in enumerate(formulas)
-                    ],
-                    "equation_average": round(sum(ratings) / len(ratings), 2) if ratings else None,
-                    "equation_notes": equation_notes.strip(),
-                }
-                report["report_path"] = _save_local_evaluation(report)
-            ss.evaluation_report = report
-            st.rerun()
-        except Exception as exc:  # noqa: BLE001
-            st.error(f"Could not save the evaluation: {safe_ui_error(exc)}")
+    st.info("The automated paper evaluation will appear here when the workflow completes.")
 
 
 def view_results():

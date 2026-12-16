@@ -9,7 +9,6 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +21,6 @@ from pydantic import ValidationError
 import paper
 from api.schemas import (
     ApprovalRequest,
-    EvaluationResponse,
-    EvaluationSubmission,
     PaperRunRequest,
     PaperStateResponse,
     RunAccepted,
@@ -109,6 +106,22 @@ def _execute_run(run_id: str, graph_input: Any) -> None:
 
         snapshot = paper.app.get_state(config)
         values = snapshot.values or {}
+        duration = max(0.0, time.monotonic() - _runs[run_id]["started_monotonic"])
+        evaluation = values.get("paper_evaluation")
+        report = None
+        if isinstance(evaluation, dict):
+            report = {
+                **evaluation,
+                "run_id": run_id,
+                "title": values.get("selected_title"),
+                "duration_seconds": round(duration, 3),
+            }
+            EVALUATION_ROOT.mkdir(parents=True, exist_ok=True)
+            destination = EVALUATION_ROOT / f"{run_id}.json"
+            report["report_path"] = str(destination.relative_to(PROJECT_ROOT))
+            temporary = destination.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(destination)
         with _runs_lock:
             record = _runs[run_id]
             record["status"] = "completed"
@@ -116,7 +129,8 @@ def _execute_run(run_id: str, graph_input: Any) -> None:
             record["validation_status"] = values.get("final_validation_status")
             record["output_files"] = values.get("output_files", [])
             record["approval"] = None
-            record["duration_seconds"] = max(0.0, time.monotonic() - record["started_monotonic"])
+            record["duration_seconds"] = duration
+            record["evaluation"] = report
     except Exception as exc:  # noqa: BLE001
         with _runs_lock:
             record = _runs[run_id]
@@ -266,85 +280,17 @@ def get_paper_state(run_id: str, _: None = Depends(_authorize)) -> PaperStateRes
         "formula_records",
         "final_validation_status", "final_validation_issues", "final_validation_warnings",
         "citation_records", "citation_issues", "claim_issues", "consistency_issues",
-        "review_issues", "verification_results", "revision_count", "output_files",
+        "review_issues", "verification_results", "paper_evaluation", "revision_count", "output_files",
     }
     safe_values = {key: values[key] for key in visible_keys if key in values}
     return PaperStateResponse(values=jsonable_encoder(safe_values))
-
-
-@app.post("/api/v1/runs/{run_id}/evaluation", response_model=EvaluationResponse)
-def submit_evaluation(
-    run_id: str,
-    request: EvaluationSubmission,
-    _: None = Depends(_authorize),
-) -> EvaluationResponse:
-    """Save human quality and equation ratings with measured run duration."""
-    record = _run_record(run_id)
-    if record["status"] != "completed":
-        raise HTTPException(status_code=409, detail="Evaluation is available after a run completes.")
-    try:
-        snapshot = paper.app.get_state(_config(run_id))
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="Completed manuscript state was not found.") from exc
-    values = snapshot.values or {}
-    formula_records = values.get("formula_records", [])
-    if len(request.equation_ratings) != len(formula_records):
-        raise HTTPException(status_code=422, detail="Provide one correctness rating for each generated equation.")
-
-    quality_scores = {
-        "completeness": request.quality_completeness,
-        "clarity": request.quality_clarity,
-        "project_alignment": request.quality_project_alignment,
-        "academic_structure": request.quality_academic_structure,
-    }
-    equation_rows = [
-        {
-            **formula,
-            "reviewer_correctness_rating": request.equation_ratings[index],
-        }
-        for index, formula in enumerate(formula_records)
-    ]
-    duration = record["duration_seconds"]
-    if duration is None:
-        duration = max(0.0, time.monotonic() - record["started_monotonic"])
-    evaluated_at = datetime.now(timezone.utc).isoformat()
-    report = {
-        "run_id": run_id,
-        "title": record.get("title"),
-        "evaluated_at": evaluated_at,
-        "duration_seconds": round(duration, 3),
-        "quality_scores": quality_scores,
-        "quality_average": round(sum(quality_scores.values()) / len(quality_scores), 2),
-        "quality_notes": request.quality_notes,
-        "equations": equation_rows,
-        "equation_average": (
-            round(sum(request.equation_ratings) / len(request.equation_ratings), 2)
-            if request.equation_ratings else None
-        ),
-        "equation_notes": request.equation_notes,
-    }
-    EVALUATION_ROOT.mkdir(parents=True, exist_ok=True)
-    destination = EVALUATION_ROOT / f"{run_id}.json"
-    temporary = destination.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(destination)
-    with _runs_lock:
-        record["evaluation"] = report
-    return EvaluationResponse(
-        run_id=run_id,
-        duration_seconds=report["duration_seconds"],
-        quality_average=report["quality_average"],
-        equation_average=report["equation_average"],
-        evaluated_at=evaluated_at,
-        report_path=str(destination.relative_to(PROJECT_ROOT)),
-    )
 
 
 @app.get("/api/v1/runs/{run_id}/evaluation")
 def get_evaluation(run_id: str, _: None = Depends(_authorize)) -> dict[str, Any]:
     record = _run_record(run_id)
     if record.get("evaluation") is None:
-        raise HTTPException(status_code=404, detail="No evaluation has been submitted for this run.")
+        raise HTTPException(status_code=404, detail="The automated evaluation is not available for this run yet.")
     return record["evaluation"]
 
 

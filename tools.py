@@ -1,8 +1,10 @@
 import json
 import os
 import random
+import re
 import threading
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import requests
@@ -22,6 +24,8 @@ _MIN_INTERVAL = float(
 )
 _rate_lock = threading.Lock()
 _last_call_at = 0.0
+_arxiv_rate_lock = threading.Lock()
+_arxiv_last_call_at = 0.0
 
 
 def _throttle() -> None:
@@ -137,6 +141,71 @@ def search_semantic_scholar(query: str) -> str:
         return json.dumps(
             {"data": [], "error": f"Semantic Scholar search failed: {error}.{note}"}
         )
+
+
+@tool
+def search_arxiv(query: str) -> str:
+    """Search arXiv for research papers and return citation-ready metadata as JSON.
+
+    The result shape is compatible with the literature collector in paper.py.
+    Each record includes title, authors, abstract, year, arXiv identifier, DOI
+    when supplied, and a stable abstract-page URL.
+    """
+    global _arxiv_last_call_at
+    query = (query or "").strip()
+    if not query:
+        return json.dumps({"data": [], "error": "An arXiv search query is required."})
+
+    # arXiv asks API clients to leave at least three seconds between requests.
+    with _arxiv_rate_lock:
+        wait = _arxiv_last_call_at + 3.0 - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _arxiv_last_call_at = time.monotonic()
+
+    atom_ns = "http://www.w3.org/2005/Atom"
+    arxiv_ns = "http://arxiv.org/schemas/atom"
+    namespaces = {"atom": atom_ns, "arxiv": arxiv_ns}
+    safe_query = query[:250].replace('"', "")
+    search_expression = f'all:"{safe_query}"'
+    try:
+        response = requests.get(
+            "https://export.arxiv.org/api/query",
+            params={"search_query": search_expression, "start": 0, "max_results": 5, "sortBy": "relevance"},
+            headers={"User-Agent": "PaperForgeAI/1.0 (research literature search)"},
+            timeout=20,
+        )
+        response.raise_for_status()
+        feed = ET.fromstring(response.content)
+        papers = []
+        for entry in feed.findall("atom:entry", namespaces):
+            entry_url = (entry.findtext("atom:id", default="", namespaces=namespaces) or "").strip()
+            arxiv_id = re.sub(r"v\d+$", "", entry_url.rsplit("/abs/", 1)[-1])
+            published = (entry.findtext("atom:published", default="", namespaces=namespaces) or "").strip()
+            doi = (entry.findtext("arxiv:doi", default="", namespaces=namespaces) or "").strip()
+            journal_ref = (entry.findtext("arxiv:journal_ref", default="", namespaces=namespaces) or "").strip()
+            papers.append({
+                "paperId": arxiv_id,
+                "title": " ".join((entry.findtext("atom:title", default="", namespaces=namespaces) or "").split()),
+                "authors": [
+                    (author.findtext("atom:name", default="", namespaces=namespaces) or "").strip()
+                    for author in entry.findall("atom:author", namespaces)
+                ],
+                "abstract": " ".join((entry.findtext("atom:summary", default="", namespaces=namespaces) or "").split()),
+                "year": published[:4],
+                "doi": doi,
+                "url": f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else entry_url,
+                "venue": journal_ref,
+                "journal": {"name": journal_ref} if journal_ref else {},
+                "publicationDate": published,
+                "fieldsOfStudy": [
+                    category.get("term", "") for category in entry.findall("atom:category", namespaces)
+                    if category.get("term")
+                ],
+            })
+        return json.dumps({"data": papers}, ensure_ascii=False)
+    except (requests.RequestException, ET.ParseError, ValueError) as error:
+        return json.dumps({"data": [], "error": f"arXiv search failed: {error}"}, ensure_ascii=False)
 
 
 @tool

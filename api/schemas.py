@@ -1,6 +1,6 @@
 """HTTP request and response schemas for the PaperForge API."""
 
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -40,25 +40,6 @@ class RunStatus(BaseModel):
     output_files: list[str] = Field(default_factory=list)
     duration_seconds: float | None = None
     error: str | None = None
-
-
-class EvaluationSubmission(BaseModel):
-    quality_completeness: int = Field(ge=1, le=5)
-    quality_clarity: int = Field(ge=1, le=5)
-    quality_project_alignment: int = Field(ge=1, le=5)
-    quality_academic_structure: int = Field(ge=1, le=5)
-    equation_ratings: list[Annotated[int, Field(ge=1, le=5)]] = Field(default_factory=list)
-    quality_notes: str = Field(default="", max_length=3000)
-    equation_notes: str = Field(default="", max_length=3000)
-
-
-class EvaluationResponse(BaseModel):
-    run_id: str
-    duration_seconds: float
-    quality_average: float
-    equation_average: float | None = None
-    evaluated_at: str
-    report_path: str
 
 
 class PaperStateResponse(BaseModel):

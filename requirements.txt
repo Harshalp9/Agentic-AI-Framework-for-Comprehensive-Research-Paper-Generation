@@ -1,64 +1,29 @@
-# LLM and LangGraph
+# Workflow and model providers
 langgraph
 langchain
 langchain-core
-langchain-google-genai
 langchain-mistralai
-
-# Web scraping and HTTP requests
-requests
-beautifulsoup4
-
-# Environment variables
-python-dotenv
-
-# Semantic Scholar
-semanticscholar
-
-# Document processing
-PyMuPDF
-python-docx
-python-pptx
-pandas
-openpyxl
-
-# RAG and vector database
-sentence-transformers
-chromadb
-
-# Backend API
-fastapi>=0.110
-uvicorn[standard]>=0.27
-python-multipart>=0.0.9
-
-# Data analysis and visualization
-numpy
-matplotlib
-
-# PDF generation
-reportlab
-
-# Validation and structured outputs
-pydantic>=2.0
-
-streamlit>=1.38
-
-
-
-pandas>=2.0
-
-graphviz>=0.20
-jinja2>=3.1
-
 langchain-groq
 
+# HTTP and configuration
+httpx
+requests
+python-dotenv
+
+# Document export and charts
+python-docx
 reportlab>=4.0
-
-
-gradio
-transformers
-accelerate
-torch
-spaces
-gradio_client
+matplotlib
 sympy>=1.12
+
+# API and web interface
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
+streamlit>=1.38
+
+# Optional GoHumanize client (used when GOHUMANIZE_SPACE_ID is configured)
+gradio_client
+
+# Schema validation
+pydantic>=2.0
