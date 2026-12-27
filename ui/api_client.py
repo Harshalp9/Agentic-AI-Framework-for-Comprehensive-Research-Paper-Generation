@@ -20,8 +20,41 @@ def base_url() -> str:
 
 
 def _headers() -> dict[str, str]:
-    token = os.getenv("PAPERFORGE_API_KEY", "").strip()
+    try:
+        import streamlit as st
+
+        token = st.session_state.get("paperforge_access_token", "")
+    except Exception:
+        token = ""
     return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def authenticate(email: str, password: str, *, signup: bool = False) -> dict[str, Any]:
+    endpoint = "signup" if signup else "login"
+    response = requests.post(
+        f"{base_url()}/api/v1/auth/{endpoint}",
+        json={"email": email, "password": password},
+        timeout=(3, 15),
+    )
+    return _json_response(response)
+
+
+def verify_email(email: str, code: str) -> dict[str, Any]:
+    response = requests.post(
+        f"{base_url()}/api/v1/auth/verify",
+        json={"email": email, "code": code},
+        timeout=(3, 15),
+    )
+    return _json_response(response)
+
+
+def resend_verification(email: str) -> dict[str, Any]:
+    response = requests.post(
+        f"{base_url()}/api/v1/auth/resend-verification",
+        json={"email": email},
+        timeout=(3, 15),
+    )
+    return _json_response(response)
 
 
 def _json_response(response: requests.Response) -> dict[str, Any]:
@@ -70,6 +103,48 @@ def get_state(run_id: str) -> dict[str, Any]:
         f"{base_url()}/api/v1/runs/{run_id}/state", headers=_headers(), timeout=(2, 10)
     )
     return _json_response(response).get("values", {})
+
+
+def get_project_papers(project_id: str) -> list[dict[str, Any]]:
+    response = requests.get(
+        f"{base_url()}/api/v1/projects/{project_id}/papers",
+        headers=_headers(), timeout=(2, 10),
+    )
+    return _json_response(response).get("papers", [])
+
+
+def get_projects() -> list[dict[str, Any]]:
+    response = requests.get(
+        f"{base_url()}/api/v1/projects", headers=_headers(), timeout=(2, 10)
+    )
+    if not response.ok:
+        _json_response(response)
+    return response.json()
+
+
+def recover_run(run_id: str, action: str) -> dict[str, Any]:
+    response = requests.post(
+        f"{base_url()}/api/v1/runs/{run_id}/recovery",
+        headers=_headers(), json={"action": action}, timeout=(2, 10),
+    )
+    return _json_response(response)
+
+
+def stop_run(run_id: str) -> dict[str, Any]:
+    response = requests.post(
+        f"{base_url()}/api/v1/runs/{run_id}/stop",
+        headers=_headers(), timeout=(2, 10),
+    )
+    return _json_response(response)
+
+
+def delete_stopped_project(project_id: str) -> None:
+    response = requests.delete(
+        f"{base_url()}/api/v1/projects/{project_id}",
+        headers=_headers(), timeout=(2, 15),
+    )
+    if response.status_code != 204:
+        _json_response(response)
 
 
 def approve_run(run_id: str, decision: dict[str, Any]) -> dict[str, Any]:

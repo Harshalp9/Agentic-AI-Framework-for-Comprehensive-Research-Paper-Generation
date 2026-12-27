@@ -2,6 +2,9 @@
 __pycache__/
 *.py[cod]
 .env
+*.db
+outputs/mcp/
 .DS_Store
 uploads/api/
 outputs/evaluations/
+backups/

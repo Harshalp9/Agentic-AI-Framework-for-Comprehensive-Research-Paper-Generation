@@ -5,7 +5,8 @@ import operator
 import re
 import ast
 import warnings
-from datetime import datetime, timezone
+import time
+from datetime import date, datetime, timezone
 from typing import Annotated, Any, TypedDict
 
 import httpx
@@ -14,9 +15,11 @@ from dotenv import load_dotenv
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.exceptions import OutputParserException
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain_groq import ChatGroq
 from langchain_mistralai import ChatMistralAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -80,7 +83,7 @@ MAX_CHARS = int(os.getenv("MAX_PROMPT_CHARS", "14000"))
 MANUSCRIPT_CHARS = 40000
 
 
-# MODELS (Mistral for generation, Groq for verification and evaluation)
+# MODELS (Google Gemini for generation; Groq for verification; Mistral for evaluation)
 
 
 class LLMErrorLogger(BaseCallbackHandler):
@@ -90,48 +93,72 @@ class LLMErrorLogger(BaseCallbackHandler):
         self.name = name
 
     def on_llm_error(self, error, **kwargs):
-        print(f"[{self.name} error] {type(error).__name__}: {str(error)[:200]}")
+        detail = getattr(error, "body", None)
+        if detail is None:
+            response = getattr(error, "response", None)
+            detail = getattr(response, "text", None) or str(error)
+        if isinstance(detail, (dict, list)):
+            detail = json.dumps(detail, ensure_ascii=False)
+        print(f"[{self.name} error] {type(error).__name__}: {str(detail)[:1000]}")
 
 
-mistral = ChatMistralAI(
-    model="mistral-small-latest",
-    temperature=0.2,
-    rate_limiter=InMemoryRateLimiter(
-        requests_per_second=float(os.getenv("MISTRAL_RPS", "0.2")),
-        check_every_n_seconds=0.1,
-        max_bucket_size=1,
-    ),
-    max_retries=2,
-    callbacks=[LLMErrorLogger("mistral")],
+generation_rate_limiter = InMemoryRateLimiter(
+    requests_per_second=float(os.getenv("GENERATION_RPS", "0.2")),
+    check_every_n_seconds=0.1,
+    max_bucket_size=1,
 )
 
-groq = ChatGroq(
-    model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+writer_model = ChatGoogleGenerativeAI(
+    model=os.getenv("GOOGLE_MODEL", "gemini-3.5-flash-lite").strip(),
+    temperature=0.1,
+    rate_limiter=generation_rate_limiter,
+    max_retries=2,
+    callbacks=[LLMErrorLogger("google")],
+)
+
+groq_verifier_model = ChatGroq(
+    model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip(),
+    timeout=float(os.getenv("GROQ_TIMEOUT_SECONDS", "120")),
     max_retries=2,
     callbacks=[LLMErrorLogger("groq")],
+)
+mistral_evaluation_model = ChatMistralAI(
+    model=os.getenv("MISTRAL_MODEL", "mistral-small-latest").strip(),
+    max_retries=2,
+    callbacks=[LLMErrorLogger("mistral")],
 )
 
 # Keep both tools available centrally, but expose only the relevant tool to
 # each model so literature research cannot trigger diagram generation.
 tools = [search_semantic_scholar, search_arxiv, generate_napkin_visual]
-tool_llm = mistral
+tool_llm = writer_model
 llm_with_tools = tool_llm.bind_tools([search_semantic_scholar, search_arxiv])
 napkin_llm_with_tools = tool_llm.bind_tools([generate_napkin_visual])
 
 
 def structured(schema):
-    """Structured-output chain for the Mistral writing and planning agents."""
-    return mistral.with_structured_output(schema)
+    """Structured-output chain for the configured writing and planning model."""
+    return writer_model.with_structured_output(schema)
 
 
 def groq_structured(schema):
-    """Structured-output chain for Groq verification and evaluation agents."""
-    return groq.with_structured_output(schema)
+    """Structured-output chain for Groq verification agents."""
+    return groq_verifier_model.with_structured_output(
+        schema,
+        method="json_schema",
+        strict=False,
+    ).with_retry(
+        retry_if_exception_type=(OutputParserException,),
+        stop_after_attempt=2,
+    )
 
 
 def _should_retry(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code in (429, 500, 502, 503, 504)
+        return exc.response.status_code in (408, 409, 429, 500, 502, 503, 504)
+    status_code = getattr(exc, "status_code", None)
+    if status_code is not None:
+        return status_code in (408, 409, 429, 500, 502, 503, 504)
     return isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError))
 
 
@@ -283,6 +310,7 @@ class ResearchState(TypedDict, total=False):
     project_description: str
     max_revisions: int
     uploaded_files: list[str]
+    output_dir: str
     messages: Annotated[list, add_messages]
 
     # Understanding / planning
@@ -367,7 +395,7 @@ class ResearchState(TypedDict, total=False):
 
 SUPERVISOR_PROMPT = """You are PaperForge AI's Supervisor Agent. 
 Coordinate the existing workflow specialists; do not invent agents, tools, capabilities, or routes. 
-Follow the graph's stage order: project understanding, planning, literature searches via Semantic Scholar and arXiv, literature analysis, gap identification, outline review and human approval, drafting, verification, review and revision, formatting, final validation, automated Groq evaluation, then export.
+Follow the graph's stage order: project understanding, planning, literature searches via Semantic Scholar and arXiv, literature analysis, gap identification, outline review and human approval, drafting, verification, review and revision, formatting, final validation, automated Mistral evaluation, then export.
 Use the human approval interrupt before drafting and pass outline feedback through the supported revision flow. Keep confirmed, uncertain, and missing information distinct. Treat the user's description, uploaded evidence, and supplied results as sources of truth. 
 Never invent methods, datasets, results, papers, authors, citations, or bibliographic details. Literature searches must use the available Semantic Scholar and arXiv tools. Complete citation, claim, consistency, and review checks; respect the configured revision limit. Use humanization and diagram generation only when configured or enabled, never in place of verification.
 Make missing inputs and unresolved validation issues visible. Export only after final validation, and report export failures accurately. Your role is orchestration, not content fabrication."""
@@ -554,7 +582,20 @@ def _extract_papers(payload: Any) -> list[dict]:
     if isinstance(payload, list):
         items = payload
     elif isinstance(payload, dict):
-        items = payload.get("data") or payload.get("papers") or payload.get("results") or [payload]
+        items = payload.get("data") or payload.get("papers") or payload.get("results")
+        # MCP transports and some provider adapters wrap tool output. Unwrap
+        # common result envelopes before treating the object as a paper.
+        if items is None:
+            for key in ("result", "content", "structuredContent", "output"):
+                nested = payload.get(key)
+                if nested is not None:
+                    if isinstance(nested, str):
+                        nested = _parse_tool_content(nested)
+                    if isinstance(nested, dict) and nested is not payload:
+                        return _extract_papers(nested)
+                    if isinstance(nested, list):
+                        return _extract_papers(nested)
+            items = [payload]
     else:
         return []
     return [p for p in items if isinstance(p, dict)]
@@ -636,6 +677,45 @@ def collect_literature_node(state: ResearchState) -> dict:
                 continue
             seen.add(key)
             papers.append(p)
+
+    # Model tool calling can stop early or return overlapping broad searches.
+    # Top up deterministically with specific plan topics so retrieval does not
+    # depend on the model deciding to make another call. Failures remain
+    # isolated per query and the normal pipeline can continue with what exists.
+    def complete_source_count() -> int:
+        return sum(
+            bool(p.get("title") and p.get("authors") and p.get("year")
+                 and p.get("abstract") and (p.get("doi") or p.get("url")))
+            for p in papers
+        )
+
+    if complete_source_count() < MIN_RELEVANT_SOURCES:
+        plan = state.get("research_plan", {})
+        topics = plan.get("literature_topics", []) if isinstance(plan, dict) else []
+        queries = []
+        for value in [*topics, state.get("research_problem", "")]:
+            query = " ".join(str(value or "").split())
+            if query and query.lower() not in {item.lower() for item in queries}:
+                queries.append(query[:200])
+            if len(queries) >= 3:
+                break
+        for query in queries:
+            for search_tool in (search_semantic_scholar, search_arxiv):
+                if complete_source_count() >= MIN_RELEVANT_SOURCES:
+                    break
+                try:
+                    content = search_tool.invoke({"query": query})
+                    payload = _parse_tool_content(content)
+                    for raw in _extract_papers(payload):
+                        p = _normalise_paper(raw)
+                        key = (p.get("doi") or p["title"]).strip().lower()
+                        if p["title"] and key not in seen:
+                            seen.add(key)
+                            papers.append(p)
+                except Exception as error:
+                    print(f"Top-up {search_tool.name} failed: {type(error).__name__}")
+            if complete_source_count() >= MIN_RELEVANT_SOURCES:
+                break
 
     for i, p in enumerate(papers, start=1):
         p["source_id"] = f"SRC{i}"
@@ -1272,7 +1352,11 @@ def writer_node(state: ResearchState) -> dict:
     print("\n--- [Stage 7] Writer ---")
     done = list(state.get("completed_sections", []))
     pending = _pending_sections(state)
-    written = {k: state[k] for k in SECTION_KEYS if state.get(k)}
+    # Avoid resending full drafts on every sequential section call. The outline
+    # and literature synthesis carry the full plan; short excerpts preserve
+    # terminology and transitions while keeping later prompts compact.
+    context_chars = max(200, int(os.getenv("WRITER_CONTEXT_SECTION_CHARS", "1200")))
+    written = {k: _txt(state[k], context_chars) for k in SECTION_KEYS if state.get(k)}
 
     common = {
         "APPROVED PAPER OUTLINE": state.get("paper_outline", {}),
@@ -1280,7 +1364,7 @@ def writer_node(state: ResearchState) -> dict:
         "ACTUAL RESULTS (verified)": state.get("actual_results", {}),
         "RESEARCH PLAN": state.get("research_plan", {}),
         "RESEARCH GAP": state.get("research_gap", {}),
-        "RETRIEVED LITERATURE (cite by source_id)": literature_brief(state, 400),
+        "RETRIEVED LITERATURE (cite by source_id)": literature_brief(state, 250),
         "LITERATURE MATRIX": state.get("literature_matrix", []),
         "LITERATURE SYNTHESIS": state.get("literature_synthesis", {}),
         "PREVIOUSLY WRITTEN SECTIONS": written,
@@ -1290,7 +1374,9 @@ def writer_node(state: ResearchState) -> dict:
         section = pending[0]
         key = section.pop("_key")
         print(f"Writing section: {section.get('title')}")
+        started_at = time.monotonic()
         out = run_agent(writer_llm, WRITER_PROMPT, {**common, "CURRENT SECTION TO WRITE": section})
+        print(f"Finished section {key} in {time.monotonic() - started_at:.1f}s.")
         content = out["content"]
         return {
             key: content,
@@ -1300,6 +1386,7 @@ def writer_node(state: ResearchState) -> dict:
 
     if "abstract" not in done:
         print("Writing abstract and index terms")
+        started_at = time.monotonic()
         out = run_agent(
             writer_llm,
             WRITER_PROMPT,
@@ -1312,6 +1399,7 @@ def writer_node(state: ResearchState) -> dict:
                 },
             },
         )
+        print(f"Finished abstract in {time.monotonic() - started_at:.1f}s.")
         return {
             "abstract": out["content"],
             "index_terms": out["index_terms"],
@@ -1997,7 +2085,7 @@ def prepare_export(state: ResearchState) -> dict:
 def napkin_request_node(state: ResearchState) -> dict:
     """Ask the bound Napkin tool model to request a diagram for Proposed Work."""
     print("\n--- [Stage 17] Napkin Architecture Diagram ---")
-    output_dir = os.path.join("outputs", "final")
+    output_dir = state.get("output_dir") or os.path.join("outputs", "final")
     os.makedirs(output_dir, exist_ok=True)
     profile = state.get("project_profile", {})
     content = (
@@ -2375,11 +2463,11 @@ from 1 to 5 and rationale for every supplied equation, preserving its text.
 """
 
 
-paper_evaluation_llm = groq_structured(PaperEvaluationReport)
+paper_evaluation_llm = mistral_evaluation_model.with_structured_output(PaperEvaluationReport)
 
 
 def paper_evaluation_node(state: ResearchState) -> dict:
-    print("\n--- [Stage 18] Automated Paper Evaluation (Groq) ---")
+    print("\n--- [Stage 18] Automated Paper Evaluation (Mistral) ---")
     report = run_agent(
         paper_evaluation_llm,
         PAPER_EVALUATION_PROMPT,
@@ -2667,7 +2755,7 @@ def document_export_node(state: ResearchState) -> dict:
         for issue in state.get("final_validation_issues", []):
             print(f"  - {issue}")
 
-    output_dir = os.path.join("outputs", "final")
+    output_dir = state.get("output_dir") or os.path.join("outputs", "final")
     os.makedirs(output_dir, exist_ok=True)
     chart_path = generate_results_chart(state, output_dir)
     state = {**state, "results_chart": chart_path}
@@ -2800,6 +2888,12 @@ graph.add_edge("napkin_result", "document_export")
 graph.add_edge("document_export", END)
 
 app = graph.compile(checkpointer=InMemorySaver())
+
+
+def configure_checkpointer(checkpointer) -> None:
+    """Replace the local in-memory saver with a deployment-persistent saver."""
+    global app
+    app = graph.compile(checkpointer=checkpointer)
 
 
 

@@ -100,6 +100,17 @@ def humanize_text(text: str) -> str:
     """Humanize prose while retaining paragraph breaks and protected spans."""
     if not text or not text.strip():
         return text
+    if (
+        os.getenv("PAPERFORGE_MCP_SERVER") != "1"
+        and os.getenv("PAPERFORGE_MCP_ENABLED", "true").lower() in {"1", "true", "yes"}
+        and os.getenv("GOHUMANIZE_SPACE_ID", "").strip()
+    ):
+        try:
+            from mcp_client import call_tool_sync
+
+            return call_tool_sync("writing", "humanize_text", {"text": text})
+        except Exception as error:  # The existing direct client remains a fallback.
+            print(f"Humanizer MCP unavailable; using the Gradio client: {type(error).__name__}")
     if _client() is None:
         return text
     return "".join(_chunks(text))

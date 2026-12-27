@@ -11,7 +11,8 @@ import requests
 from dotenv import load_dotenv
 from langchain.tools import tool
 
-load_dotenv()
+if os.getenv("PAPERFORGE_MCP_SERVER") != "1":
+    load_dotenv()
 
 SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
 
@@ -105,11 +106,21 @@ def search_semantic_scholar(query: str) -> str:
     cannot be safely turned into citations.
     """
 
+    if os.getenv("PAPERFORGE_MCP_SERVER") != "1" and os.getenv("PAPERFORGE_MCP_ENABLED", "true").lower() in {"1", "true", "yes"}:
+        try:
+            from mcp_client import call_tool_sync
+
+            return call_tool_sync("literature", "search_semantic_scholar", {"query": query})
+        except Exception as error:  # Preserve the established direct-HTTP fallback.
+            print(f"Semantic Scholar MCP unavailable; using the HTTP client: {type(error).__name__}")
+
     url = "https://api.semanticscholar.org/graph/v1/paper/search"
 
     params = {
         "query": query,
-        "limit": 5,
+        # Ten results per query gives the collector enough headroom to reach
+        # the 15-source target after duplicates are removed across searches.
+        "limit": 10,
         "fields": (
             "paperId,title,authors,abstract,year,url,externalIds,venue,"
             "publicationVenue,journal,publicationDate,"
@@ -151,6 +162,14 @@ def search_arxiv(query: str) -> str:
     Each record includes title, authors, abstract, year, arXiv identifier, DOI
     when supplied, and a stable abstract-page URL.
     """
+    if os.getenv("PAPERFORGE_MCP_SERVER") != "1" and os.getenv("PAPERFORGE_MCP_ENABLED", "true").lower() in {"1", "true", "yes"}:
+        try:
+            from mcp_client import call_tool_sync
+
+            return call_tool_sync("literature", "search_arxiv", {"query": query})
+        except Exception as error:  # Preserve the established direct-HTTP fallback.
+            print(f"arXiv MCP unavailable; using the HTTP client: {type(error).__name__}")
+
     global _arxiv_last_call_at
     query = (query or "").strip()
     if not query:
@@ -171,7 +190,7 @@ def search_arxiv(query: str) -> str:
     try:
         response = requests.get(
             "https://export.arxiv.org/api/query",
-            params={"search_query": search_expression, "start": 0, "max_results": 5, "sortBy": "relevance"},
+            params={"search_query": search_expression, "start": 0, "max_results": 10, "sortBy": "relevance"},
             headers={"User-Agent": "PaperForgeAI/1.0 (research literature search)"},
             timeout=20,
         )
@@ -215,6 +234,18 @@ def generate_napkin_visual(content: str, context: str, output_path: str) -> str:
     Requires NAPKIN_API_KEY. Returns a JSON object containing `ok` and either
     the downloaded file path or a non-sensitive error description.
     """
+    if os.getenv("PAPERFORGE_MCP_SERVER") != "1" and os.getenv("PAPERFORGE_MCP_ENABLED", "true").lower() in {"1", "true", "yes"}:
+        try:
+            from mcp_client import call_tool_sync
+
+            return call_tool_sync("writing", "generate_napkin_visual", {
+                "content": content,
+                "context": context,
+                "output_path": output_path,
+            })
+        except Exception as error:  # Preserve the established direct-HTTP fallback.
+            print(f"Napkin MCP unavailable; using the HTTP client: {type(error).__name__}")
+
     token = os.getenv("NAPKIN_API_KEY", "").strip()
     if not token:
         return json.dumps({"ok": False, "error": "NAPKIN_API_KEY is not configured."})

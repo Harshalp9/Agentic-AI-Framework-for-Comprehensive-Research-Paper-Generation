@@ -205,16 +205,21 @@ MIME = {
 
 
 DEFAULTS = {
+    "paperforge_access_token": "",
+    "paperforge_account_email": "",
+    "paperforge_verification_email": "",
     "phase": "setup",        # setup | running | awaiting_approval | done | error
     "thread_id": None,
     "pending": None,         # next graph input to run
     "payload": None,         # interrupt payload for approval
+    "approval_project_name": "",
+    "approval_custom_title": "",
     "seen": [],              # nodes completed
     "last": None,            # last completed node
     "log": [],               # (node, message)
     "revisions": 0,
     "error": None,
-    "max_rev": 2,
+    "max_rev": int(os.getenv("MAX_REVISIONS", "1")),
     "description_text": "",
     "paper_metadata": {},
     "api_mode": False,
@@ -344,20 +349,23 @@ def _coerce(v: str):
 def safe_ui_error(value: object) -> str:
     message = str(value)
     message = re.sub(
-        r"\b(?:mistral|groq|gpt-\d+(?:\.\d+)*|claude)[-_][A-Za-z0-9./-]+\b",
+        r"\b(?:gemini|groq|mistral|gpt-\d+(?:\.\d+)*|claude)[-_][A-Za-z0-9./-]+\b",
         "[model]",
         message,
         flags=re.IGNORECASE,
     )
     message = re.sub(
-        r"\b(?:paperforge\s+api|fastapi|mistral|groq|semantic scholar|napkin|openai|anthropic)\b",
+        r"\b(?:paperforge\s+api|fastapi|gemini|groq|mistral|semantic scholar|napkin|openai|anthropic)\b",
         "generation service",
         message,
         flags=re.IGNORECASE,
     )
-    configured_model = os.getenv("GROQ_MODEL", "").strip()
-    if configured_model:
-        message = re.sub(re.escape(configured_model), "[model]", message, flags=re.IGNORECASE)
+    for configured_model in (
+        os.getenv("GROQ_MODEL", "").strip(),
+        os.getenv("MISTRAL_MODEL", "").strip(),
+    ):
+        if configured_model:
+            message = re.sub(re.escape(configured_model), "[model]", message, flags=re.IGNORECASE)
     return message
 
 
@@ -408,11 +416,79 @@ def render_sidebar():
                 for node, msg in ss.log[-40:]:
                     st.markdown(f"**{NODE_LABELS.get(node, node)}** - {msg}")
 
+        if ss.paperforge_access_token:
+            if ss.api_mode and ss.api_run_id and ss.phase == "running":
+                if st.button("Stop current run", key="stop_current_run", use_container_width=True):
+                    try:
+                        result = api_client.stop_run(ss.api_run_id)
+                        if result.get("status") == "stopped":
+                            ss.phase = "stopped"
+                        st.rerun()
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"Could not stop the run: {safe_ui_error(exc)}")
+            try:
+                projects = api_client.get_projects()
+                interrupted = [p for p in projects if p.get("status") == "interrupted"]
+                if interrupted:
+                    with st.expander("Interrupted projects", expanded=True):
+                        st.caption("The server stopped during these projects. Choose what to do.")
+                        for project in interrupted:
+                            run_id = project["run_id"]
+                            label = project.get("project_name") or project.get("title") or project.get("description", run_id)[:80]
+                            st.markdown(f"**{label}**")
+                            resume_col, stop_col = st.columns(2)
+                            if resume_col.button("Resume", key=f"resume_{run_id}", use_container_width=True):
+                                api_client.recover_run(run_id, "resume")
+                                ss.api_mode = True
+                                ss.api_run_id = run_id
+                                ss.api_event_cursor = 0
+                                ss.phase = "running"
+                                st.rerun()
+                            if stop_col.button("Stop", key=f"stop_{run_id}", use_container_width=True):
+                                api_client.recover_run(run_id, "stop")
+                                if ss.api_run_id == run_id:
+                                    ss.phase = "stopped"
+                                st.rerun()
+                stopped = [p for p in projects if p.get("status") == "stopped"]
+                if stopped:
+                    with st.expander("Stopped projects", expanded=False):
+                        for project in stopped:
+                            run_id = project["run_id"]
+                            label = project.get("project_name") or project.get("title") or project.get("description", run_id)[:80]
+                            st.markdown(f"**{label}**")
+                            resume_col, delete_col = st.columns(2)
+                            if resume_col.button("Resume", key=f"resume_stopped_{run_id}", use_container_width=True):
+                                try:
+                                    api_client.recover_run(run_id, "resume")
+                                    ss.api_mode = True
+                                    ss.api_run_id = run_id
+                                    ss.thread_id = run_id
+                                    ss.api_event_cursor = 0
+                                    ss.seen = []
+                                    ss.last = None
+                                    ss.log = []
+                                    ss.pending = None
+                                    ss.payload = None
+                                    ss.error = None
+                                    ss.state_error = None
+                                    ss.evaluation_report = None
+                                    ss.phase = "running"
+                                    st.rerun()
+                                except Exception as exc:  # noqa: BLE001
+                                    st.error(f"Could not resume the project: {safe_ui_error(exc)}")
+                            if delete_col.button("Delete project", key=f"delete_{run_id}", use_container_width=True):
+                                api_client.delete_stopped_project(run_id)
+                                if ss.api_run_id == run_id:
+                                    reset_all()
+                                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.caption(f"Could not load project actions: {safe_ui_error(exc)}")
+
         if st.button("🔄 New project", use_container_width=True, disabled=ss.phase == "running"):
             reset_all()
             st.rerun()
 
-        st.caption("Tip: don't click anything while the pipeline is running; it would interrupt the run.")
+        st.caption("You can stop an active run from the sidebar.")
 
 
 
@@ -608,6 +684,8 @@ def _watch_api_run():
         st.info("Starting project analysis. The first progress update will appear when the first agent finishes.")
 
     run_status = status.get("status")
+    if run_status == "stopping":
+        st.info("Stop requested. The current workflow step will finish before the run stops.")
     if run_status == "awaiting_approval":
         ss.payload = status.get("approval") or {}
         if ss.last != "human_approval":
@@ -621,6 +699,12 @@ def _watch_api_run():
     elif run_status == "failed":
         ss.error = status.get("error") or "The backend workflow failed."
         ss.phase = "error"
+        st.rerun(scope="app")
+    elif run_status == "interrupted":
+        ss.phase = "interrupted"
+        st.rerun(scope="app")
+    elif run_status == "stopped":
+        ss.phase = "stopped"
         st.rerun(scope="app")
 
 
@@ -645,21 +729,14 @@ def run_pipeline():
         st.rerun()
         return
 
-    st.subheader("⚙️ Pipeline running")
-    st.caption(
-        "The workflow reports progress after each agent finishes. Project analysis and literature searches "
-        "can take a little while; this page should remain visible while they run."
-    )
-    st.progress(progress_value(ss.seen))
-    st.markdown(render_chips(ss.seen, ss.last), unsafe_allow_html=True)
-
-    # Use the API backend whenever it is reachable; preserve standalone use by
-    # falling back locally only when no API server is listening.
+    # Account-owned projects must run through the API so their files and state
+    # are persisted with the authenticated owner.
     try:
         api_client.health_check()
     except (requests.ConnectionError, requests.Timeout):
-        st.caption("The generation backend is unavailable; continuing with local execution.")
-        _run_local_pipeline(graph_input)
+        ss.error = "The generation API is unavailable. Your account project was not started; retry when the API is online."
+        ss.phase = "error"
+        st.rerun()
         return
     except Exception as exc:  # noqa: BLE001
         ss.error = str(exc)
@@ -760,6 +837,11 @@ def view_approval():
 
     with t3:
         papers = vals.get("literature_results", [])
+        if ss.api_mode and ss.api_run_id:
+            try:
+                papers = api_client.get_project_papers(ss.api_run_id) or papers
+            except Exception:
+                pass
         if not papers:
             st.warning("No papers were retrieved. Literature search returned no sources; citations will be unsupported.")
         elif len(papers) < MIN_RELEVANT_SOURCES:
@@ -775,9 +857,21 @@ def view_approval():
 
     st.divider()
     st.markdown("#### Your decision")
+    st.text_input(
+        "Project name (optional)",
+        key="approval_project_name",
+        max_chars=200,
+        placeholder="Give this project a name you can recognize later",
+    )
     chosen = None
     if titles:
         chosen = st.radio("Choose the paper title", titles, index=0)
+    custom_title = st.text_input(
+        "Or enter a custom generated paper title",
+        key="approval_custom_title",
+        max_chars=500,
+        placeholder="Type the title to use for the generated paper",
+    )
     feedback = st.text_area(
         "Feedback (only needed if you reject)",
         placeholder="e.g. Add more detail to the Result and Discussion section; focus the gap on scalability...",
@@ -787,8 +881,12 @@ def view_approval():
     c1, c2 = st.columns(2)
     if c1.button("✅ Approve and write the paper", type="primary", use_container_width=True):
         resume = {"status": "approved", "feedback": ""}
-        if chosen:
-            resume["selected_title"] = chosen
+        selected_title = custom_title.strip() or chosen
+        if selected_title:
+            resume["selected_title"] = selected_title
+        project_name = ss.approval_project_name.strip()
+        if project_name:
+            resume["project_name"] = project_name
         ss.pending = Command(resume=resume)
         ss.phase = "running"
         st.rerun()
@@ -849,7 +947,7 @@ def _render_evaluation(vals: dict):
             ("Evidence grounding", "evidence_grounding"),
         ]
         with st.container(border=True):
-            st.success(f"Automated Groq evaluation: {report.get('overall_score', 'n/a')} / 5")
+            st.success(f"Automated Mistral evaluation: {report.get('overall_score', 'n/a')} / 5")
             st.caption(report.get("summary", ""))
             score_cols = st.columns(len(dimensions))
             for column, (label, key) in zip(score_cols, dimensions):
@@ -933,6 +1031,11 @@ def view_results():
 
     with tab_lit:
         papers = vals.get("literature_results", [])
+        if ss.api_mode and ss.api_run_id:
+            try:
+                papers = api_client.get_project_papers(ss.api_run_id) or papers
+            except Exception:
+                pass
         if not papers:
             st.info("No literature retrieved.")
         for p in papers:
@@ -1026,21 +1129,100 @@ def view_error():
 
 
 
-# MAIN
+# ACCOUNT AND MAIN
 
 
-render_header()
-render_sidebar()
+def view_account():
+    if ss.paperforge_verification_email:
+        email = ss.paperforge_verification_email
+        st.markdown("## Verify your college email")
+        st.caption(f"Enter the six-digit code sent to {email}. The code expires in 10 minutes.")
+        with st.form("paperforge_email_verification"):
+            code = st.text_input("Verification code", max_chars=6)
+            submitted = st.form_submit_button("Verify email", type="primary", use_container_width=True)
+        if submitted:
+            try:
+                account = api_client.verify_email(email, code)
+                ss.paperforge_access_token = account["access_token"]
+                ss.paperforge_account_email = account["email"]
+                ss.paperforge_verification_email = ""
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not verify email: {safe_ui_error(exc)}")
+        left, right = st.columns(2)
+        if left.button("Resend code", use_container_width=True):
+            try:
+                api_client.resend_verification(email)
+                st.success("If the account needs verification, a new code has been sent.")
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not send a new code: {safe_ui_error(exc)}")
+        if right.button("Back to sign in", use_container_width=True):
+            ss.paperforge_verification_email = ""
+            st.rerun()
+        return
 
-if ss.phase == "setup":
-    view_setup()
-elif ss.phase == "running":
-    run_pipeline()
-elif ss.phase == "awaiting_approval":
-    st.markdown(render_chips(ss.seen, ss.last), unsafe_allow_html=True)
-    view_approval()
-elif ss.phase == "done":
-    st.markdown(render_chips(ss.seen, "document_export"), unsafe_allow_html=True)
-    view_results()
-elif ss.phase == "error":
-    view_error()
+    st.markdown("## Sign in to PaperForge")
+    st.caption("Create an account with your @vit.edu address. Project descriptions, evidence files, and generated papers are saved to your account.")
+    mode = st.radio("Account", ["Sign in", "Create account"], horizontal=True)
+    with st.form("paperforge_account"):
+        email = st.text_input("College email", placeholder="name@vit.edu")
+        password = st.text_input("Password", type="password", help="At least 12 characters.")
+        submitted = st.form_submit_button(mode, type="primary", use_container_width=True)
+    if submitted:
+        try:
+            account = api_client.authenticate(email, password, signup=(mode == "Create account"))
+            if account.get("verification_required"):
+                ss.paperforge_verification_email = account["email"]
+            else:
+                ss.paperforge_access_token = account["access_token"]
+                ss.paperforge_account_email = account["email"]
+            st.rerun()
+        except Exception as exc:  # noqa: BLE001
+            message = safe_ui_error(exc)
+            st.error(f"Could not authenticate: {message}")
+            if mode == "Create account" and "account created" in message.lower():
+                if st.button("Try sending the verification code again", use_container_width=True):
+                    try:
+                        api_client.resend_verification(email)
+                        ss.paperforge_verification_email = email.strip().lower()
+                        st.rerun()
+                    except Exception as resend_error:  # noqa: BLE001
+                        st.error(f"Could not send a new code: {safe_ui_error(resend_error)}")
+            if mode == "Sign in" and "verify your college email" in message.lower():
+                if st.button("Send a verification code", use_container_width=True):
+                    try:
+                        api_client.resend_verification(email)
+                        ss.paperforge_verification_email = email.strip().lower()
+                        st.rerun()
+                    except Exception as resend_error:  # noqa: BLE001
+                        st.error(f"Could not send a new code: {safe_ui_error(resend_error)}")
+
+
+if not ss.paperforge_access_token:
+    view_account()
+else:
+    render_header()
+    with st.sidebar:
+        st.caption(f"Signed in as {ss.paperforge_account_email}")
+        if st.button("Sign out", use_container_width=True):
+            ss.paperforge_access_token = ""
+            ss.paperforge_account_email = ""
+            st.rerun()
+    render_sidebar()
+
+    if ss.phase == "setup":
+        view_setup()
+    elif ss.phase == "running":
+        run_pipeline()
+    elif ss.phase == "awaiting_approval":
+        st.markdown(render_chips(ss.seen, ss.last), unsafe_allow_html=True)
+        view_approval()
+    elif ss.phase == "done":
+        st.markdown(render_chips(ss.seen, "document_export"), unsafe_allow_html=True)
+        view_results()
+    elif ss.phase == "error":
+        view_error()
+    elif ss.phase == "interrupted":
+        st.warning("This project was interrupted when the server stopped. Choose Resume or Stop in the sidebar.")
+    elif ss.phase == "stopped":
+        st.info("This project was stopped. You can resume it from the sidebar or start a new paper.")

@@ -1,0 +1,127 @@
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_DB: paperforge
+      POSTGRES_USER: paperforge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperforge -d paperforge"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    restart: unless-stopped
+    logging: *default-logging
+    env_file: .env
+    environment:
+      ENVIRONMENT: production
+      PAPERFORGE_JWT_SECRET: ${PAPERFORGE_JWT_SECRET:?Set PAPERFORGE_JWT_SECRET in .env}
+      DATABASE_URL: postgresql+asyncpg://paperforge:${POSTGRES_PASSWORD}@db:5432/paperforge
+      PAPERFORGE_API_URL: http://api:8000
+      PAPERFORGE_SHUTDOWN_TIMEOUT_SECONDS: ${PAPERFORGE_SHUTDOWN_TIMEOUT_SECONDS:-300}
+      MCP_LITERATURE_URL: http://mcp-literature:8000/mcp
+      MCP_WRITING_URL: http://mcp-writing:8000/mcp
+      MCP_LITERATURE_TOKEN: ${MCP_SHARED_TOKEN:?Set MCP_SHARED_TOKEN in .env}
+      MCP_WRITING_TOKEN: ${MCP_SHARED_TOKEN:?Set MCP_SHARED_TOKEN in .env}
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips=172.16.0.0/12,127.0.0.1", "--timeout-graceful-shutdown", "1800"]
+    depends_on:
+      db:
+        condition: service_healthy
+      mcp-literature:
+        condition: service_started
+      mcp-writing:
+        condition: service_started
+    volumes:
+      - paper-files:/app/uploads
+      - paper-outputs:/app/outputs
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build: .
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      PAPERFORGE_API_URL: http://api:8000
+    command: ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8501:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+    depends_on:
+      web:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  mcp-literature:
+    build: .
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      MCP_TRANSPORT: streamable-http
+      MCP_PORT: 8000
+      MCP_SERVER_TOKEN: ${MCP_SHARED_TOKEN:?Set MCP_SHARED_TOKEN in .env}
+      SEMANTIC_SCHOLAR_API_KEY: ${SEMANTIC_SCHOLAR_API_KEY:-}
+    command: ["python", "-m", "mcp_servers.literature"]
+    expose: ["8000"]
+
+  mcp-writing:
+    build: .
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      MCP_TRANSPORT: streamable-http
+      MCP_PORT: 8000
+      MCP_SERVER_TOKEN: ${MCP_SHARED_TOKEN:?Set MCP_SHARED_TOKEN in .env}
+      NAPKIN_API_KEY: ${NAPKIN_API_KEY:-}
+      GOHUMANIZE_SPACE_ID: ${GOHUMANIZE_SPACE_ID:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+    command: ["python", "-m", "mcp_servers.writing"]
+    volumes:
+      - paper-outputs:/app/outputs
+    expose: ["8000"]
+
+volumes:
+  postgres-data:
+  paper-files:
+  paper-outputs:
+  caddy-data:
+  caddy-config:
