@@ -210,7 +210,7 @@ Two asynchronous MCP servers expose the existing providers: `mcp_servers.literat
 
 ## Deploy with Docker Compose
 
-Copy `.env.example` to `.env`, set `DOMAIN` to a DNS name pointing at the server, and add the model/provider API keys and SMTP delivery credentials. Generate long random hexadecimal values for `PAPERFORGE_JWT_SECRET`, `POSTGRES_PASSWORD`, and `MCP_SHARED_TOKEN` (for example, `openssl rand -hex 32`). Production sign-up sends a one-time email code to prove the user controls the `@vit.edu` mailbox. `requirements.txt` pins direct dependencies and Docker installs the platform-aware exact dependency snapshot in `requirements.lock`. Refresh the lock deliberately when changing dependencies.
+Create or edit `.env` in the project root, set `DOMAIN` to a DNS name pointing at the server, and add the model/provider API keys and SMTP delivery credentials. Generate long random hexadecimal values for `PAPERFORGE_JWT_SECRET`, `POSTGRES_PASSWORD`, and `MCP_SHARED_TOKEN` (for example, `openssl rand -hex 32`). Production sign-up sends a one-time email code to prove the user controls the `@vit.edu` mailbox. `requirements.txt` pins direct dependencies and Docker installs the platform-aware exact dependency snapshot in `requirements.lock`. Refresh the lock deliberately when changing dependencies.
 
 Run the production safety checks before building an image:
 
@@ -230,3 +230,15 @@ The Caddy service serves the Streamlit interface on ports 80/443, obtains HTTPS 
 PostgreSQL stores accounts, durable queued jobs, uploaded evidence, manuscript text, run records, and LangGraph checkpoints. Workers claim queued jobs atomically from PostgreSQL, so pending jobs survive an API restart and are picked up automatically. Each run writes exports into its own directory to prevent concurrent projects from overwriting one another. A run that was already executing at shutdown is marked interrupted; its owner can resume or stop it. Graceful shutdown waits for queued work up to `PAPERFORGE_SHUTDOWN_TIMEOUT_SECONDS`; Docker allows up to 30 minutes before force-stopping the API.
 
 Create an application-consistent backup with `sh scripts/backup.sh`. It pauses the API and UI, then writes a PostgreSQL dump and an archive of the upload/output volumes under `backups/`. Restore during maintenance with `sh scripts/restore.sh <database.dump> <files.tar.gz>`. Keep backup copies off the VPS and periodically verify restores on a separate instance. Configure an external uptime monitor for `https://<your-domain>/api/v1/health` and forward container logs to your hosting provider or log service. Docker keeps bounded local logs. Set `SENTRY_DSN` to enable exception reporting; request bodies, cookies, and authorization headers are scrubbed before events are sent.
+
+## Publish the image to Docker Hub
+
+Docker Hub stores the image; it does not run the application. Install and start Docker Desktop, then sign in to Docker Hub from a terminal and build and push the project image:
+
+```bash
+docker login --username YOUR_DOCKERHUB_USERNAME
+docker build --tag YOUR_DOCKERHUB_USERNAME/paperforge:1.0.0 .
+docker push YOUR_DOCKERHUB_USERNAME/paperforge:1.0.0
+```
+
+Replace the username and version tag with your Docker Hub account and release version. The Docker build excludes `.env`, local uploads, generated outputs, and SQLite checkpoints. Keep `.env` on the machine running Docker Compose; never put credentials in the image. The image can then be pulled with `docker pull YOUR_DOCKERHUB_USERNAME/paperforge:1.0.0`. To run the complete production stack, configure the Compose services on a Docker host with the domain, secrets, persistent volumes, and network ports described above.

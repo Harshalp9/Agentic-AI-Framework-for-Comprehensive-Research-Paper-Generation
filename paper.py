@@ -156,9 +156,15 @@ def groq_structured(schema):
 def _should_retry(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in (408, 409, 429, 500, 502, 503, 504)
-    status_code = getattr(exc, "status_code", None)
-    if status_code is not None:
-        return status_code in (408, 409, 429, 500, 502, 503, 504)
+    retryable_status_codes = (408, 409, 429, 500, 502, 503, 504)
+    for attr in ("status_code", "code"):
+        status_code = getattr(exc, attr, None)
+        if status_code in retryable_status_codes:
+            return True
+    response = getattr(exc, "response", None)
+    response_status = getattr(response, "status_code", None)
+    if response_status in retryable_status_codes:
+        return True
     return isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError))
 
 

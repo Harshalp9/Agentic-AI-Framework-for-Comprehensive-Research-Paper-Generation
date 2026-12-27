@@ -4,5 +4,6 @@ __pycache__
 *.py[cod]
 .env
 paperforge.db
+*_checkpoints.sqlite*
 uploads
 outputs
